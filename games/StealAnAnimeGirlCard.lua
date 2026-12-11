@@ -15,7 +15,7 @@ local function loadPhosphor()
 			if not bestVersion or v > bestVersion then best, bestVersion = lib, v end
 		end
 	end
-	consider(function() return game:HttpGet(PHOSPHOR_URL) end)
+	consider(function() return game:HttpGet(PHOSPHOR_URL .. "?t=" .. os.time()) end) -- ?t= skips GitHub's cache
 	if type(isfile) == "function" and isfile("phosphor/ui.lua") then
 		consider(function() return readfile("phosphor/ui.lua") end)
 	end
@@ -1510,8 +1510,9 @@ end
 Window = Phosphor:CreateWindow({
 	Name = "card_hub",
 	ConfigName = "cardhub", -- workspace/phosphor/cardhub_<slot>.json
-	-- what auto_reload runs after a teleport: the latest version from GitHub
-	Reload = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/EyeSaberYT/PhosphorHub/main/games/StealAnAnimeGirlCard.lua"))()',
+	-- what auto_reload runs after a teleport: the latest version from GitHub (?t= skips GitHub's
+	-- 5-minute cache, which would otherwise hand out the previous version right after an update)
+	Reload = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/EyeSaberYT/PhosphorHub/main/games/StealAnAnimeGirlCard.lua?t=" .. os.time()))()',
 	HideKey = Enum.KeyCode.RightShift,
 	Width = 470,
 	Height = 520,

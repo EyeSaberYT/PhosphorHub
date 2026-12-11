@@ -57,7 +57,7 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 local queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
 if SETTINGS.followTeleports and queue and not memo.queued then
 	memo.queued = true
-	pcall(queue, ("getgenv().__universalAuto = true loadstring(game:HttpGet(%q))()"):format(LOADER_URL))
+	pcall(queue, ("getgenv().__universalAuto = true loadstring(game:HttpGet(%q .. \"?t=\" .. os.time()))()"):format(LOADER_URL))
 end
 
 local placeEntry = PLACES[game.PlaceId]
@@ -94,7 +94,9 @@ end
 local function getSource(e)
 	if e.file and isfile and isfile(e.file) then return readfile(e.file), e.file end
 	if e.url then
-		local ok, body = pcall(game.HttpGet, game, e.url)
+		-- ?t= skips GitHub's 5-minute cache (else you'd get the previous version right after an update)
+		local fresh = e.url .. (e.url:find("?", 1, true) and "&" or "?") .. "t=" .. os.time()
+		local ok, body = pcall(game.HttpGet, game, fresh)
 		if ok and type(body) == "string" and #body > 0 and not body:find("^404") then return body, e.url end
 		return nil, "couldn't download " .. e.url
 	end
