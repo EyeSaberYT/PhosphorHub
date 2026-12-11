@@ -89,7 +89,7 @@ do
 	local Client, Util, Types = Library.Client, Library:FindFirstChild("Util"), Library:FindFirstChild("Types")
 	for _, name in ipairs({"Save", "Network", "ZoneCmds", "MapCmds", "TeleportMapCmds", "RebirthCmds", "EggCmds", "HatchingCmds",
 		"PetCmds", "PotionCmds", "FruitCmds", "CurrencyCmds", "UpgradeCmds", "EnchantCmds", "LoginStreakCmds", "InstancingCmds",
-		"TradingPlazaCmds", "FFlags", "MasteryCmds", "FlexibleFlagCmds", "RankCmds", "HoverboardCmds"}) do
+		"TradingPlazaCmds", "FFlags", "MasteryCmds", "FlexibleFlagCmds", "RankCmds", "HoverboardCmds", "MachineCmds"}) do
 		M[name] = req(Client:FindFirstChild(name))
 	end
 	for _, name in ipairs({"ZonesUtil", "WorldsUtil", "RanksUtil"}) do
@@ -156,10 +156,12 @@ local S = {
 	potions = true, potionMaxTier = 10, fruits = true, rewards = true,
 	afkMode = true, afkAlways = false, -- no 3D + low fps while Roblox isn't the focused window (or always)
 	rankQuests = true,
+	machines = true, machineReserve = 50000, -- upgrade machines: combine up, always keeping this many diamonds
 	magnet = true, -- keep a Magnet Flag up where the farming stands
+	instantOrbs = false, -- every orb picked up as it spawns (Super Magnet style; riskier, so off by default)
 }
 local stats = {zones = 0, rebirths = 0, sweeps = 0, batches = 0, eggs = 0, equips = 0, potions = 0, fruits = 0,
-	gifts = 0, rankRewards = 0, streaks = 0, questItems = 0, magnets = 0}
+	gifts = 0, rankRewards = 0, streaks = 0, questItems = 0, magnets = 0, instantOrbs = 0, machines = 0}
 local info = {} -- what the loops found out, for the labels
 local activity = "starting"
 local reported = {}
@@ -929,6 +931,272 @@ local function keepMagnet(d)
 	return left > 0
 end
 
+---------------------------------------------------------------- instant orbs (the Super Magnet way)
+
+-- The game's orb code has a Super Magnet mode (the Super Magnet enchant, or a flag the server sets on an
+-- orb): such an orb flies to you from any distance, and one more than 150 studs out is collected on the
+-- spot. Marking every new orb that way has the game's own code pick everything up right after it spawns -
+-- no walking, no flags, and the same "Orbs: Collect" a Super Magnet player sends. You don't own the
+-- enchant though, so a server that checks for it would notice: that's why it's off by default.
+local instant = {pc = nil, up = nil, triedAt = -1e9}
+local function liveOrbs()
+	-- OrbCmds keeps its live orbs in an upvalue of ProcessCreate (re-read every time: "Orbs: Clear" swaps it)
+	if not instant.pc and os.clock() - instant.triedAt > 30 then
+		instant.triedAt = os.clock()
+		for _, f in ipairs(getgc(false)) do
+			if type(f) == "function" and islclosure(f) and debug.info(f, "n") == "ProcessCreate"
+				and tostring(debug.info(f, "s")):find("OrbCmds") then
+				instant.pc = f
+				break
+			end
+		end
+	end
+	local pc = instant.pc
+	if not pc then return nil end
+	if instant.up then
+		local ok, t = pcall(debug.getupvalue, pc, instant.up)
+		if ok and type(t) == "table" then return t end
+	end
+	local ok, ups = pcall(debug.getupvalues, pc)
+	if not ok or type(ups) ~= "table" then return nil end
+	for i, v in pairs(ups) do
+		if type(v) == "table" then
+			local _, s = next(v)
+			if type(s) == "table" and rawget(s, "_part") ~= nil and rawget(s, "_pickupDelay") ~= nil then
+				instant.up = i
+				return v
+			end
+		end
+	end
+	return nil
+end
+local function markOrbs()
+	local t = liveOrbs()
+	if not t then return 0 end
+	local n = 0
+	for _, o in pairs(t) do
+		if type(o) == "table" and not o._superMagnet and not o._collected then
+			o._superMagnet = true
+			n += 1
+		end
+	end
+	return n
+end
+
+---------------------------------------------------------------- upgrade machines
+
+-- The game's upgrade machines combine stacks into the next tier for diamonds: potions/enchants take a
+-- fixed number per tier (less with Potions/Enchants "Better Crafting" mastery), fruits combine into
+-- Rainbow fruits. The singular machine calls below are the same ones its buttons send. Your
+-- Supercomputer Radio lets you use the machines from anywhere; without it, this walks to the machine
+-- (within the game's 80-stud range) first. Equipped enchants are never consumed.
+local lastMachines = 0
+local dirCache = {}
+local function dirMaxTier(cat, id, fallback)
+	local key = cat .. "/" .. tostring(id)
+	if dirCache[key] == nil then
+		local v = fallback
+		local ok, dir = pcall(function() return M.Directory[cat][id] end)
+		E()
+		if ok and type(dir) == "table" then
+			if dir.PreventUpgrade then v = 0 elseif tonumber(dir.MaxTier) then v = tonumber(dir.MaxTier) end
+		end
+		dirCache[key] = v
+	end
+	return dirCache[key]
+end
+local function perTier(fnName, tier)
+	return tonumber(V(M.Balancing and M.Balancing[fnName], tier))
+end
+local function upgradeCost(kind, resultTier)
+	local fn = kind == "potion" and "CalcPotionUpgradeCost" or "CalcEnchantUpgradeCost"
+	return tonumber(V(M.Balancing and M.Balancing[fn], math.min(resultTier, 9))) or math.huge
+end
+local function diamonds() return coins("Diamonds") end
+local function fruitsPerRainbow()
+	local per = tonumber(M.Balancing and M.Balancing.Constants and M.Balancing.Constants.FruitsPerRainbowFruit) or 12
+	local perk = tonumber(V(M.MasteryCmds and M.MasteryCmds.GetPerkPower, "Fruit", "LessFruitRequired")) or 0
+	return math.max(1, per - perk)
+end
+local function invStacks(d, cat)
+	local t = {}
+	for uid, it in pairs(((d.Inventory or {})[cat]) or {}) do
+		if it.id then table.insert(t, {uid = uid, id = it.id, tier = tonumber(it.tn) or 1, amount = tonumber(it._am) or 1}) end
+	end
+	table.sort(t, function(a, b)
+		if a.tier ~= b.tier then return a.tier < b.tier end
+		return a.amount > b.amount
+	end)
+	return t
+end
+local function equippedSet(d)
+	local s = {}
+	for _, uid in pairs(d.EquippedEnchants or {}) do s[uid] = true end
+	return s
+end
+local function machineNear(name)
+	local MC = M.MachineCmds
+	if not MC then return false end
+	if V(MC.CanUse, name) == true then return true end -- close enough, or the radio
+	local entry = V(MC.GetClosestMachine, name)
+	if type(entry) ~= "table" then entry = V(MC.GetClosestMachine, "SuperMachine") end
+	local target
+	local ok, t = pcall(function()
+		local e = entry
+		if type(e) ~= "table" then return nil end
+		if e.InteractPart then return e.InteractPart.Position end
+		if e.Pad and e.Pad.pad then return e.Pad.pad:GetPivot().Position end
+		if e.Position then return e.Position end
+		if e.Model then return e.Model:GetPivot().Position end
+		return nil
+	end)
+	E()
+	target = ok and t or nil
+	if not target then return false end
+	activity = "walking to the upgrade machine"
+	walkTo((groundAt(target) or target) + Vector3.new(0, 3, 0), 12, 45)
+	return V(MC.CanUse, name) == true
+end
+
+local function craftableNow(d)
+	for _, s in ipairs(invStacks(d, "Potion")) do
+		local req = perTier("CalcPotionsPerTierRequired", s.tier)
+		if req and s.tier < dirMaxTier("Potions", s.id, 11) and s.amount >= req then return "potions" end
+	end
+	if flagOn("UpgradeEnchants") then
+		local eq = equippedSet(d)
+		for _, s in ipairs(invStacks(d, "Enchant")) do
+			local req = perTier("CalcEnchantsPerTierRequired", s.tier)
+			if req and not eq[s.uid] and s.tier < dirMaxTier("Enchants", s.id, 10) and s.amount >= req then return "enchants" end
+		end
+	end
+	local total = 0
+	for _, it in pairs((d.Inventory or {}).Fruit or {}) do
+		if it.id ~= "Rainbow" then total += tonumber(it._am) or 0 end
+	end
+	if total >= fruitsPerRainbow() then return "fruits" end
+	return nil
+end
+
+local function craftKind(kind)
+	local cat = kind == "potion" and "Potion" or "Enchant"
+	local dirCat = kind == "potion" and "Potions" or "Enchants"
+	local reqFn = kind == "potion" and "CalcPotionsPerTierRequired" or "CalcEnchantsPerTierRequired"
+	local remote = kind == "potion" and "UpgradePotionsMachine_Activate" or "UpgradeEnchantsMachine_Activate"
+	local machine = kind == "potion" and "UpgradePotionsMachine" or "UpgradeEnchantsMachine"
+	if kind == "enchant" and not flagOn("UpgradeEnchants") then
+		info.machineNote = "enchant machine is off right now"
+		return 0
+	end
+	local made, near, failed = 0, false, {}
+	for _ = 1, 80 do
+		if not alive or not S.machines then break end
+		local d = save()
+		if not d then break end
+		local equipped = kind == "enchant" and equippedSet(d) or {}
+		local cand, candReq
+		for _, s in ipairs(invStacks(d, cat)) do
+			local req = perTier(reqFn, s.tier)
+			if req and not failed[s.id .. ":" .. s.tier] and not equipped[s.uid]
+				and s.tier < dirMaxTier(dirCat, s.id, kind == "potion" and 11 or 10) and s.amount >= req then
+				cand, candReq = s, req
+				break
+			end
+		end
+		if not cand then break end
+		if diamonds() - S.machineReserve < upgradeCost(kind, cand.tier + 1) then break end -- keep the reserve
+		if not near then
+			near = machineNear(machine)
+			if not near then info.machineNote = "couldn't reach the " .. kind .. " machine" break end
+		end
+		local crafts = math.floor(cand.amount / candReq)
+		local per = upgradeCost(kind, cand.tier + 1)
+		local budget = diamonds() - S.machineReserve
+		if per > 0 and budget < per * crafts then crafts = math.floor(budget / per) end
+		if crafts <= 0 then break end -- lowest tier first: higher ones cost the same or more
+		activity = ("upgrading %s tier %d → %d (x%d)"):format(cand.id, cand.tier, cand.tier + 1, crafts)
+		local consumed = 0
+		for attempt = 1, 3 do
+			local okF, done, msg = invoke(remote, cand.uid, crafts)
+			if not (okF and done ~= false) then info.machineNote = tostring(msg or done) end
+			local t0 = os.clock()
+			while os.clock() - t0 < 2 do -- the server updates your save a moment later
+				local d2 = save()
+				local after = d2 and d2.Inventory[cat] and d2.Inventory[cat][cand.uid]
+				consumed = cand.amount - ((after and tonumber(after._am)) or 0)
+				if consumed > 0 then break end
+				task.wait(0.25)
+			end
+			if consumed > 0 then break end
+			task.wait(1.2) -- the machine needs a moment between crafts; a refusal isn't final
+		end
+		if consumed > 0 then
+			local n = math.max(1, math.floor(consumed / candReq))
+			made += n
+			stats.machines += n
+		else
+			failed[cand.id .. ":" .. cand.tier] = true
+		end
+	end
+	return made
+end
+
+local function craftFruits()
+	if not S.machines then return 0 end
+	if not flagOn("UpgradeFruitsMachine") then
+		info.machineNote = "fruit machine is off right now"
+		return 0
+	end
+	local d = save()
+	if not d then return 0 end
+	local per = fruitsPerRainbow()
+	local sel, total = {}, 0
+	for uid, it in pairs((d.Inventory or {}).Fruit or {}) do
+		if it.id ~= "Rainbow" then
+			local a = tonumber(it._am) or 0
+			if a > 0 then sel[uid] = a total += a end
+		end
+	end
+	local crafts = math.floor(total / per)
+	if crafts <= 0 then return 0 end
+	local dia = diamonds() - S.machineReserve
+	if dia < crafts * 10 then crafts = math.floor(dia / 10) end -- CalcFruitUpgradeCost is 10 per Rainbow fruit
+	if crafts <= 0 then return 0 end
+	if total > crafts * per then -- take only what the affordable batch needs
+		local left, trimmed = crafts * per, {}
+		for uid, a in pairs(sel) do
+			if left > 0 then trimmed[uid] = math.min(a, left) left -= trimmed[uid] end
+		end
+		sel = trimmed
+	end
+	if not machineNear("UpgradeFruitsMachine") then
+		info.machineNote = "couldn't reach the fruit machine"
+		return 0
+	end
+	activity = ("combining fruits into %d Rainbow fruits"):format(crafts)
+	local okF, done = invoke("UpgradeFruitsMachine_Activate", sel)
+	task.wait(0.8)
+	if okF and done ~= false then
+		stats.machines += crafts
+		return crafts
+	end
+	info.machineNote = "the fruit machine refused"
+	return 0
+end
+
+local function machinesTrip()
+	info.machineNote = nil
+	local parts = {}
+	local n = craftKind("potion")
+	if n > 0 then table.insert(parts, "potions +" .. n) end
+	n = craftKind("enchant")
+	if n > 0 then table.insert(parts, "enchants +" .. n) end
+	n = craftFruits()
+	if n > 0 then table.insert(parts, "rainbow fruits +" .. n) end
+	info.machines = #parts > 0 and table.concat(parts, " · ") or nil
+	if Window and #parts > 0 then Window:Notify("upgraded: " .. table.concat(parts, ", "), "ok", 4) end
+end
+
 ---------------------------------------------------------------- income (what the hatch budget grows by)
 
 local income = {last = nil, currency = nil, rate = 0}
@@ -980,6 +1248,13 @@ local function brainStep()
 		hatchTrip(egg)
 		return
 	end
+	-- upgrade machines: combine duplicates up when there's something to combine (at most every 2 minutes;
+	-- with the radio it needs no walking, otherwise it walks to the machine and back via the farm below)
+	if S.machines and os.clock() - lastMachines > 120 and craftableNow(d) then
+		lastMachines = os.clock()
+		machinesTrip()
+		return
+	end
 	-- farming: stand in your best area
 	if not S.bestArea then activity = "farming where you stand" return end
 	local z = refreshFarm(d)
@@ -1001,7 +1276,7 @@ local function brainStep()
 		return
 	end
 	activity = "farming " .. z._id
-	if os.clock() - lastSweep > 4 then
+	if os.clock() - lastSweep > 4 and not S.instantOrbs then -- (instant_orbs picks them all up already)
 		lastSweep = os.clock()
 		-- orbs: a Magnet Flag collects the whole area by itself; walking over is the fallback (no flags
 		-- left, or another kind of flag holds the area)
@@ -1044,6 +1319,7 @@ do
 	local Farm = Window:Tab("farm")
 	Farm:Section("farming")
 	H.bestArea = Farm:Toggle({Name = "best_area", Desc = "stands in your best area (your pets farm it)", Default = true, Callback = function(on) S.bestArea = on end})
+	H.instantOrbs = Farm:Toggle({Name = "instant_orbs", Desc = "picks up every orb as it spawns (Super Magnet style, riskier)", Default = false, Callback = function(on) S.instantOrbs = on end})
 	H.magnet = Farm:Toggle({Name = "magnet_flags", Desc = "keeps a Magnet Flag up: it collects every orb", Default = true, Callback = function(on) S.magnet = on end})
 	H.collect = Farm:Toggle({Name = "collect_orbs", Desc = "walks to orbs out of reach (when no magnet is up)", Default = true, Callback = function(on) S.collect = on end})
 	Farm:Section("progress")
@@ -1084,10 +1360,41 @@ local function robloxFocused()
 	end
 	return true -- can't tell: treat it as focused
 end
+-- with 3D off Roblox shows an empty white screen, which looks like a crash: cover it with a dark screen
+-- that says what's going on
+local function afkScreen(show)
+	if show and not (afk.gui and afk.gui.Parent) then
+		local gui = Instance.new("ScreenGui")
+		gui.Name = "ps99_hub_afk"
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 1e6
+		gui.ResetOnSpawn = false
+		local bg = Instance.new("Frame")
+		bg.Size = UDim2.fromScale(1, 1)
+		bg.BackgroundColor3 = Color3.fromRGB(12, 14, 18)
+		bg.BorderSizePixel = 0
+		bg.Parent = gui
+		local text = Instance.new("TextLabel")
+		text.Size = UDim2.fromScale(1, 1)
+		text.BackgroundTransparency = 1
+		text.Font = Enum.Font.Code
+		text.TextSize = 20
+		text.TextColor3 = Color3.fromRGB(140, 220, 160)
+		text.Text = "ps99_hub · afk mode\n\nthe game keeps farming - only the picture is paused to save your PC\nclick into this window to see it again (or switch afk_mode off in the items tab)"
+		text.Parent = bg
+		local ok = pcall(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+		if not ok then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+		afk.gui = gui
+	elseif not show and afk.gui then
+		afk.gui:Destroy()
+		afk.gui = nil
+	end
+end
 local function applyAfk()
 	local want = alive and S.afkMode and (S.afkAlways or not robloxFocused()) or false
 	if want == afk.applied then return end
 	afk.applied = want
+	afkScreen(want)
 	pcall(function() RunService:Set3dRenderingEnabled(not want) end)
 	if type(setfpscap) == "function" then
 		if want then
@@ -1129,6 +1436,12 @@ do
 	H.potions = Items:Toggle({Name = "potions", Desc = "keeps one potion of each kind running", Default = true, Callback = function(on) S.potions = on end})
 	Items:Slider({Name = "potion_max_tier", Desc = "never uses potions above this tier", Min = 1, Max = 10, Step = 1, Default = 10, Callback = function(v) S.potionMaxTier = v end})
 	H.fruits = Items:Toggle({Name = "fruits", Desc = "keeps every fruit's queue full", Default = true, Callback = function(on) S.fruits = on end})
+	Items:Section("upgrade machines")
+	H.machines = Items:Toggle({Name = "upgrade_machines", Desc = "combines potions, enchants, fruits up (diamonds)", Default = true,
+		Callback = function(on) S.machines = on end})
+	Items:Slider({Name = "machine_diamond_reserve", Desc = "diamonds upgrades must always keep", Min = 0, Max = 500000, Step = 5000, Default = 50000,
+		Callback = function(v) S.machineReserve = v end})
+	UI.machines = Items:Label("machines: -")
 	Items:Section("rewards")
 	H.rewards = Items:Toggle({Name = "claim_rewards", Desc = "free gifts, rank rewards, login streak", Default = true, Callback = function(on) S.rewards = on end})
 	Items:Section("afk")
@@ -1152,6 +1465,7 @@ function H.debug()
 		egg = info.egg and info.egg._id, batchCost = info.batchCost, hatchBlock = info.hatchBlock,
 		range = range, super = super, stray = farm.part and #strayOrbs(farm.part, range) or -1,
 		magnetLeft = info.magnetLeft, magnets = info.magnets, quests = info.quests, afk = afk.applied,
+		machines = info.machines, machineNote = info.machineNote,
 	}
 end
 
@@ -1166,7 +1480,7 @@ local function infoStep()
 	UI.area.Text = ("area: %s%s · next: %s"):format(z and (z.ZoneNumber .. " ") or "", tostring(farm.zone or "-"),
 		nz and ("%s for %s%s"):format(nz._id, short(info.nextPrice), info.zoneBlock and (" (" .. info.zoneBlock .. ")") or "") or "none in this world")
 	local ml = info.magnetLeft
-	UI.orbs.Text = ("orbs: %s · %d magnets placed%s · %d walks"):format(
+	UI.orbs.Text = S.instantOrbs and ("orbs: instant · %d picked up as they spawned"):format(stats.instantOrbs) or ("orbs: %s · %d magnets placed%s · %d walks"):format(
 		not S.magnet and "magnet_flags off"
 			or (ml and ml > 0) and ("magnet up, %d:%02d left"):format(math.floor(ml / 60), math.floor(ml % 60))
 			or (ml and ml < 0) and "another flag holds this area"
@@ -1180,6 +1494,8 @@ local function infoStep()
 		short(hatchBudget), info.hatchBlock and (" (" .. info.hatchBlock .. ")") or "") or "egg: none in this world"
 	UI.hatch.Text = ("hatched: %d eggs in %d hatches · equip best x%d"):format(stats.eggs, stats.batches, stats.equips)
 	UI.items.Text = ("items: %d potions · %d fruits used · %d login streaks"):format(stats.potions, stats.fruits, stats.streaks)
+	UI.machines.Text = ("machines: %d upgrades crafted%s%s"):format(stats.machines,
+		info.machines and (" · " .. info.machines) or "", info.machineNote and (" (" .. info.machineNote .. ")") or "")
 	local d = save()
 	if d then
 		local need
@@ -1223,6 +1539,11 @@ end)
 Window:Track(RunService.Heartbeat:Connect(function()
 	E()
 	local now = os.clock()
+	if S.instantOrbs and now - (H._orbs or 0) >= 0.05 then -- new orbs: marked within a frame or so of spawning
+		H._orbs = now
+		local ok, n = pcall(markOrbs)
+		if ok then stats.instantOrbs += n else report("instant orbs", n) end
+	end
 	if now - (H._info or 0) >= 0.5 then
 		H._info = now
 		local ok, err = pcall(infoStep)
