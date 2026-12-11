@@ -954,6 +954,9 @@ local function gradePlan()
 	return nil
 end
 
+-- something better to do right now (a pack to grab, a carrier to rob)? Set further down, where both exist.
+local urgentWork
+
 -- grades at the machine and stays there: between cash rolls it waits right here for the budget.
 -- Every few seconds it hands the loop back (new packs, coins, a sale) and returns true = come back here;
 -- false = this card is done or can't go on (then home is the treadmill again).
@@ -962,6 +965,10 @@ local function doGrading(target, useToken)
 	goNear(point)
 	local started = os.clock()
 	while alive and autoGrade and os.clock() - started < 6 do
+		if urgentWork and urgentWork() then -- a new pack / a carrier: go, and come back here after
+			lastGradeCheck = 0
+			return true
+		end
 		local price
 		if not useToken then -- a cash roll: within the per-roll cap, and paid from the income budget
 			local okP, p = G(GradeInfo.Price, target.card)
@@ -1206,7 +1213,7 @@ local function doCoins(parts)
 	local root = rootPart()
 	if not root then return end
 	table.sort(parts, function(a, b) return (a.Position - root.Position).Magnitude < (b.Position - root.Position).Magnitude end)
-	for i = 1, math.min(#parts, 12) do
+	for i = 1, math.min(#parts, 4) do -- a few at a time, so new packs / carriers get looked at in between
 		local part = parts[i]
 		if not (alive and autoCoins) then break end
 		if part.Parent and part.Transparency < 1 then
@@ -1292,6 +1299,12 @@ local function droppedPackNear(pos)
 	return best
 end
 
+-- how far ahead of where we see a runner the server has them, in seconds of their speed: our ping plus
+-- Roblox's smoothing of other players' movement. Starts at 0.12 s and moves toward every lead that hits.
+local stealLead = 0.12
+local LEAD_TRIES = {0, -0.06, 0.06, -0.12, 0.12}
+local stealLog = {} -- the last few attempts, for H.stealLog()
+
 local function doSteal(t)
 	local victim = t.player
 	local weapon = weaponTool()
@@ -1309,33 +1322,48 @@ local function doSteal(t)
 	end)
 	local started, lastSwing, lastPos = os.clock(), 0, nil
 	local firstSwingAt = os.clock() + 0.15 -- the server has to see us next to them before the first swing lands
+	local swings, swingLead, speedAtSwing = 0, nil, 0
 	while alive and autoSteal and os.clock() - started < 4 do
 		if not victim.Parent or victim:GetAttribute("Carrying") ~= true then break end -- dropped it (or delivered)
 		local vroot = victim.Character and victim.Character:FindFirstChild("HumanoidRootPart")
 		local root = rootPart()
 		if not (vroot and root) or inSpawn(vroot.Position) then break end -- safe in spawn now
 		lastPos = vroot.Position
-		-- right on them (a stud behind, so we're not inside their body), facing the way they run: within
-		-- 3.5 studs any swing counts, and when the server has them a bit further along their run, they're
-		-- right in front of us, inside the hit cone
 		local v = vroot.AssemblyLinearVelocity
 		local flatV = Vector3.new(v.X, 0, v.Z)
-		local dir = flatV.Magnitude > 2 and flatV.Unit or Vector3.new(vroot.CFrame.LookVector.X, 0, vroot.CFrame.LookVector.Z).Unit
-		local spot = vroot.Position - dir * 1
+		local speed = flatV.Magnitude
+		local dir = speed > 2 and flatV.Unit or Vector3.new(vroot.CFrame.LookVector.X, 0, vroot.CFrame.LookVector.Z).Unit
+		-- the server checks the hit against ITS copy of them, which is further along their run than what we
+		-- see (other players' movement reaches us about 0.1 s late). Stand where the server has them, a
+		-- stud past it, facing back at them; each swing tries a slightly different lead around the learned one
+		local lead = math.clamp(stealLead + LEAD_TRIES[swings % #LEAD_TRIES + 1], 0, 0.4)
+		local spot = vroot.Position + flatV * lead + dir * 1
 		root.AssemblyLinearVelocity = Vector3.zero
-		root.CFrame = CFrame.lookAt(spot, spot + dir)
+		root.CFrame = CFrame.lookAt(spot, spot - dir)
 		if os.clock() >= firstSwingAt and os.clock() - lastSwing >= 0.85
 			and attr("Carrying") ~= true and attr("Down") ~= true and attr("Stunned") ~= true then
 			lastSwing = os.clock()
+			swings += 1
+			swingLead, speedAtSwing = lead, speed
 			if weapon.Parent ~= character() then hum:EquipTool(weapon) end
 			fire("Swing")
 		end
 		RunService.Heartbeat:Wait()
 	end
+	-- the hit message can come in just after the pack drops: give it a moment, or a hit goes unlearned
+	if swings > 0 and victim:GetAttribute("Carrying") ~= true then waitUntil(function() return hit end, 0.4) end
 	conn:Disconnect()
 	E()
 	pcall(function() hum:UnequipTools() end)
-	if hit then stats.hits += 1 end
+	if hit then
+		stats.hits += 1
+		-- learn: the lead that just worked is close to the real lag
+		if swingLead then stealLead = stealLead * 0.5 + swingLead * 0.5 end
+	end
+	table.insert(stealLog, ("%s %s at %d studs/s: %d swings, %s (lead now %.2fs)"):format(
+		rarityName(t.order), hit and "HIT" or "miss", math.floor(speedAtSwing), swings,
+		swingLead and ("last lead %.2fs"):format(swingLead) or "no swing", stealLead))
+	if #stealLog > 10 then table.remove(stealLog, 1) end
 	if victim:GetAttribute("Carrying") == true or not lastPos then
 		stealSkip[victim] = os.clock() + 8 -- out of reach this time: someone else next
 		goHome()
@@ -1351,6 +1379,12 @@ local function doSteal(t)
 		Window:Notify(("stole a %s pack from %s"):format(rarityName(rarityOrder(pack:GetAttribute("Rarity"))), victim.DisplayName), "ok", 4)
 	end
 	return ok, why
+end
+
+-- checked between grading rolls: a pack to grab or a carrier to rob comes first
+urgentWork = function()
+	if autoSteal and teleportMode and #stealTargets() > 0 then return true end
+	return autoGrab and pickTarget() ~= nil
 end
 
 ---------------------------------------------------------------- the main loops
@@ -1608,6 +1642,7 @@ end
 
 H.stats = stats
 H.lastGrab = function() return lastGrab end
+H.stealLog = function() return stealLog end
 -- one teleport grab of the best pack at or above `order` (pause auto_grab + treadmill first, or the loop moves you)
 H.grabOnce = function(order)
 	local saved = minRarity
