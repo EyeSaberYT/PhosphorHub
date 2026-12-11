@@ -185,9 +185,10 @@ local gradeShare = 50 -- % of your income cash grading may use (the rest keeps p
 local autoCraft = true
 local freeGirlCases, buyGirlChests = true, false
 local autoCoins = true
+local autoSteal, stealMinRarity, stealSkipFriends = false, 5, true -- 5 = legendary
 
 local stats = {grabbed = 0, failed = 0, placed = 0, opened = 0, soldCards = 0, soldPacks = 0, soldFor = 0, upgrades = 0, claims = 0,
-	quests = 0, grades = 0, crafts = 0, girls = 0, coins = 0, trails = 0}
+	quests = 0, grades = 0, crafts = 0, girls = 0, coins = 0, trails = 0, steals = 0, hits = 0, stealTries = 0}
 local activity = "starting"
 local skip = setmetatable({}, {__mode = "k"}) -- pack model -> os.clock() until we leave it alone
 local reported = {}
@@ -1190,6 +1191,136 @@ local function doCoins(parts)
 	goHome()
 end
 
+---------------------------------------------------------------- auto steal
+-- Players carrying a pack can be hit: they drop it on the ground and anyone can take it. The game's
+-- rules (WeaponService): 0.8 s between swings, the weapon in hand, not while you carry a pack yourself,
+-- nobody inside spawn (safe zone), reach = 6 studs + the weapon's range + 2.5, in a 150 degree cone in
+-- front of you (any direction within 3.5 studs), at most 7 studs apart in height.
+
+local function inSpawn(pos)
+	if WorldLayout and WorldLayout.IsInSpawn then
+		local ok, res = pcall(WorldLayout.IsInSpawn, pos)
+		if ok then return res == true end
+	end
+	return pos.Z < 0 and pos.Z > -180 and math.abs(pos.X) < 250
+end
+
+local friendCache = {}
+local function isFriend(p)
+	local known = friendCache[p.UserId]
+	if known == nil then
+		friendCache[p.UserId] = "checking"
+		task.spawn(function()
+			local ok, res = pcall(LocalPlayer.IsFriendsWith, LocalPlayer, p.UserId)
+			friendCache[p.UserId] = ok and res == true
+		end)
+		return true -- not sure yet: leave them alone this round
+	end
+	return known ~= false
+end
+
+local stealSkip = setmetatable({}, {__mode = "k"}) -- player -> os.clock() until we leave them alone
+local function stealTargets()
+	local list = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer and p:GetAttribute("Carrying") == true and p:GetAttribute("Down") ~= true and (stealSkip[p] or 0) < os.clock() then
+			local order = rarityOrder(p:GetAttribute("CarryRarity"))
+			local proot = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+			if proot and order >= stealMinRarity and not inSpawn(proot.Position) and not (stealSkipFriends and isFriend(p)) then
+				table.insert(list, {player = p, order = order, rarity = p:GetAttribute("CarryRarity")})
+			end
+		end
+	end
+	table.sort(list, function(a, b) return a.order > b.order end)
+	return list
+end
+
+local function weaponTool()
+	for _, holder in ipairs({character(), LocalPlayer:FindFirstChildOfClass("Backpack")}) do
+		if holder then
+			for _, t in ipairs(holder:GetChildren()) do
+				if t:IsA("Tool") and t:GetAttribute("Kind") == "Weapon" then return t end
+			end
+		end
+	end
+end
+
+-- the pack a hit knocked loose: lying on the ground near where the carrier was
+local function droppedPackNear(pos)
+	local runtime = workspace:FindFirstChild("PackRuntime")
+	if not runtime then return nil end
+	local best, bestD
+	for _, folder in ipairs(runtime:GetChildren()) do
+		for _, m in ipairs(folder:GetChildren()) do
+			if m:GetAttribute("State") == "Ground" and (tonumber(m:GetAttribute("CarrierUserId")) or 0) == 0 then
+				local p = packPosition(m)
+				local d = p and (p - pos).Magnitude
+				if d and d < 40 and (not bestD or d < bestD) then best, bestD = m, d end
+			end
+		end
+	end
+	return best
+end
+
+local function doSteal(t)
+	local victim = t.player
+	local weapon = weaponTool()
+	local hum = humanoid()
+	if not (weapon and hum) then return false, "no weapon" end
+	stats.stealTries += 1
+	if weapon.Parent ~= character() then
+		hum:EquipTool(weapon)
+		task.wait(0.15)
+		E()
+	end
+	local hit = false
+	local conn = Remotes.WeaponHit.OnClientEvent:Connect(function(attackerId, targetId)
+		if attackerId == myId and targetId == victim.UserId then hit = true end
+	end)
+	local started, lastSwing, lastPos = os.clock(), 0, nil
+	while alive and autoSteal and os.clock() - started < 4 do
+		if not victim.Parent or victim:GetAttribute("Carrying") ~= true then break end -- dropped it (or delivered)
+		local vroot = victim.Character and victim.Character:FindFirstChild("HumanoidRootPart")
+		local root = rootPart()
+		if not (vroot and root) or inSpawn(vroot.Position) then break end -- safe in spawn now
+		lastPos = vroot.Position
+		-- the server has them a bit further along their run than we see them: stand there, in their path,
+		-- facing them, and swing as often as the cooldown lets us
+		local v = vroot.AssemblyLinearVelocity
+		local flatV = Vector3.new(v.X, 0, v.Z)
+		local ahead = vroot.Position + flatV * 0.2
+		local dir = flatV.Magnitude > 2 and flatV.Unit or Vector3.new(vroot.CFrame.LookVector.X, 0, vroot.CFrame.LookVector.Z).Unit
+		local spot = ahead + dir * 2
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = CFrame.lookAt(spot, Vector3.new(ahead.X, spot.Y, ahead.Z))
+		if os.clock() - lastSwing >= 0.85 and attr("Carrying") ~= true and attr("Down") ~= true and attr("Stunned") ~= true then
+			lastSwing = os.clock()
+			if weapon.Parent ~= character() then hum:EquipTool(weapon) end
+			fire("Swing")
+		end
+		RunService.Heartbeat:Wait()
+	end
+	conn:Disconnect()
+	E()
+	pcall(function() hum:UnequipTools() end)
+	if hit then stats.hits += 1 end
+	if victim:GetAttribute("Carrying") == true or not lastPos then
+		stealSkip[victim] = os.clock() + 8 -- out of reach this time: someone else next
+		goHome()
+		return false, "missed"
+	end
+	-- it's on the ground now (if the hit was ours, or it was delivered: then there's nothing to find)
+	local pack
+	waitUntil(function() pack = droppedPackNear(lastPos) return pack ~= nil end, 1.2)
+	if not pack then goHome() return false, hit and "pack not found" or "delivered" end
+	local ok, why = grabByTeleport({model = pack, pos = packPosition(pack), order = rarityOrder(pack:GetAttribute("Rarity")), loc = tonumber(pack:GetAttribute("Loc")) or 0})
+	if ok then
+		stats.steals += 1
+		Window:Notify(("stole a %s pack from %s"):format(rarityName(rarityOrder(pack:GetAttribute("Rarity"))), victim.DisplayName), "ok", 4)
+	end
+	return ok, why
+end
+
 ---------------------------------------------------------------- the main loops
 
 local function brainStep()
@@ -1205,7 +1336,18 @@ local function brainStep()
 		return
 	end
 
-	-- token rain coins don't last: first
+	-- someone running home with a pack: it's only out there for a few seconds
+	if autoSteal and teleportMode then
+		local targets = stealTargets()
+		if #targets > 0 then
+			local t = targets[1]
+			activity = ("stealing a %s pack from %s"):format(rarityName(t.order), t.player.DisplayName)
+			doSteal(t)
+			return
+		end
+	end
+
+	-- token rain coins don't last: next
 	if autoCoins and teleportMode then
 		local parts = coinParts()
 		if #parts > 0 then
@@ -1341,6 +1483,14 @@ do
 	Farm:Label("  1 common · 2 uncommon · 3 rare · 4 epic · 5 legendary · 6 mythic")
 	Farm:Label("  7 arcane · 8 secret · 9 eternal · 10 divine · 11 op")
 
+	Farm:Section("steal (teleport mode)")
+	H.steal = Farm:Toggle({Name = "auto_steal", Desc = "hits players carrying a pack, takes it home", Default = false, Callback = function(on) autoSteal = on end})
+	raritySlider(Farm, {Name = "steal_min_rarity", Desc = "only packs this rare (name below)", Min = 1, Max = 11, Step = 1, Default = 5,
+		Callback = function(v) stealMinRarity = v end}, function(v)
+		return v <= 1 and "  -> steals any pack" or ("  -> steals %s packs and rarer"):format(rarityName(v))
+	end)(stealMinRarity)
+	H.stealFriends = Farm:Toggle({Name = "skip_friends", Desc = "leaves your friends alone", Default = true, Callback = function(on) stealSkipFriends = on end})
+
 	Farm:Section("plot")
 	H.place = Farm:Toggle({Name = "auto_place", Desc = "puts packs on free spots, best first", Default = true, Callback = function(on) autoPlace = on end})
 	H.open = Farm:Toggle({Name = "auto_open", Desc = "opens packs when they're ready", Default = true, Callback = function(on) autoOpen = on end})
@@ -1472,8 +1622,8 @@ local function infoStep()
 	local nextMin = Config.Boss and Config.Boss.MinSpeed and Config.Boss.MinSpeed[loc + 1]
 	UI.speed.Text = ("speed: %s · walk %.0f · L%d%s"):format(short(speed), freeWalkSpeed, loc, nextMin and (" (L%d at %s)"):format(loc + 1, short(nextMin)) or "")
 	UI.packs.Text = ("packs: plot %d (%d ready) · inventory %d/%d · cards %d/%d"):format(onPlot, ready, attr("PacksCount") or 0, attr("InvPacksMax") or 125, attr("CardsCount") or 0, attr("InvCardsMax") or 250)
-	UI.session.Text = ("session: %d grabbed · %d opened · sold %d cards + %d packs for $%s · %d upgrades"):format(
-		stats.grabbed, stats.opened, stats.soldCards, stats.soldPacks, short(stats.soldFor), stats.upgrades)
+	UI.session.Text = ("session: %d grabbed · %d stolen (%d hits / %d tries) · %d opened · sold %d cards + %d packs for $%s · %d upgrades"):format(
+		stats.grabbed, stats.steals, stats.hits, stats.stealTries, stats.opened, stats.soldCards, stats.soldPacks, short(stats.soldFor), stats.upgrades)
 	local parts = {}
 	for _, kind in ipairs({"Binder", "Treadmill"}) do
 		local p = upgradePrice(kind)
