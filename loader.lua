@@ -13,12 +13,14 @@ local LOADER_URL = REPO .. "loader.lua"
 local GAMES = {
 	[10769757641] = {name = "Steal an Anime Girl Card", url = REPO .. "games/StealAnAnimeGirlCard.lua"},
 	[10773092464] = {name = "Unscrew Every Screw", url = REPO .. "games/UnscrewEveryScrew.lua"},
+	[3317771874] = {name = "Pet Simulator 99", url = REPO .. "games/PetSimulator99.lua"},
 	-- [1234567890] = {name = "Some Game", url = REPO .. "games/SomeGame.lua"},
 }
 
 local PLACES = {
 	-- a place entry wins over its game's entry; false = run nothing there
 	[109592006922775] = false, -- Unscrew Every Screw lobby: no screw room to farm
+	[85920622393590] = false, -- Pet Simulator 99 "Classic!" event: its own engine, no hub for it yet
 }
 
 local FALLBACK = nil -- every other game, e.g. {name = "my universal script", url = "https://..."}

@@ -1,0 +1,953 @@
+--!nocheck
+-- Pet Simulator 99 - auto farm hub on the phosphor UI.
+-- Stands in your best area (your pets farm it on their own), walks over to the orbs and lootbags out of
+-- pickup range, buys the next area as soon as its share of your coins covers it, rebirths when the game
+-- offers one, hatches your best egg with the other share (the game's own auto hatch), equips your best
+-- pets, keeps your potions and fruits running and claims free gifts, rank rewards and the login streak.
+--
+-- Only the game's own client functions, and remote names its current code sends: PS99 keeps its old
+-- remote names around (Pets_EquipBest, Ranks_ClaimAll, ...) though the game no longer uses them, so a
+-- call to one of those marks you as a script. No paid features you don't own (auto farm, auto tapper),
+-- and the game's input tracker (Turing) is left alone: switching it off would stand out on its own.
+
+-- Phosphor UI: whichever is newer, the GitHub copy or the one in the workspace
+local PHOSPHOR_URL = "https://raw.githubusercontent.com/EyeSaberYT/Phosphor/refs/heads/main/Phosphor.lua"
+local function loadPhosphor()
+	local best, bestVersion
+	local function consider(getSource)
+		local ok, lib = pcall(function() return loadstring(getSource())() end)
+		if ok and type(lib) == "table" then
+			local v = tonumber(lib.Version) or 0
+			if not bestVersion or v > bestVersion then best, bestVersion = lib, v end
+		end
+	end
+	consider(function() return game:HttpGet(PHOSPHOR_URL .. "?t=" .. os.time()) end) -- ?t= skips GitHub's cache
+	if type(isfile) == "function" and isfile("phosphor/ui.lua") then
+		consider(function() return readfile("phosphor/ui.lua") end)
+	end
+	assert(best, "[ps99 hub] couldn't load the Phosphor UI")
+	return best
+end
+local Phosphor = loadPhosphor()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+local VirtualUser = game:GetService("VirtualUser")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+-- game code we call can hand this thread back with lower permissions; put them back
+local function E() if setthreadidentity then pcall(setthreadidentity, 8) end end
+E()
+
+local Window -- the phosphor window (made further down, used by the loops)
+
+---------------------------------------------------------------- the game's modules
+
+local Library = ReplicatedStorage:WaitForChild("Library", 15)
+assert(Library and Library:FindFirstChild("Client"), "[ps99 hub] this isn't Pet Simulator 99 (no Library.Client)")
+
+-- call game code the way game scripts do (identity 2): a lot of it requires modules lazily, which fails
+-- at the executor's identity ("Cannot require a non-RobloxScript module from a RobloxScript")
+local function G(f, ...)
+	if type(f) ~= "function" then return false, "missing" end
+	if setthreadidentity then pcall(setthreadidentity, 2) end
+	local res = table.pack(pcall(f, ...))
+	E()
+	return table.unpack(res, 1, res.n)
+end
+-- the same for a call with one result we need: that result, or nil when the call failed
+local function V(f, ...)
+	local ok, v = G(f, ...)
+	if ok then return v end
+	return nil
+end
+-- game code that waits on the server (teleports, hatching, purchases): never longer than `limit` seconds
+-- (the call keeps going on its own thread; the loops move on)
+local function timed(limit, f, ...)
+	local args = table.pack(...)
+	local done, res = false, nil
+	task.spawn(function()
+		res = table.pack(G(f, table.unpack(args, 1, args.n)))
+		done = true
+	end)
+	local started = os.clock()
+	while not done and os.clock() - started < limit do task.wait(0.05) end
+	E()
+	if not done then return false, "timeout" end
+	return table.unpack(res, 1, res.n)
+end
+
+local M = {} -- the game's modules, in one table (Luau allows only 200 locals per function)
+local function req(inst)
+	if not inst then return nil end
+	local ok, m = G(require, inst)
+	return ok and m or nil
+end
+do
+	local Client, Util, Types = Library.Client, Library:FindFirstChild("Util"), Library:FindFirstChild("Types")
+	for _, name in ipairs({"Save", "Network", "ZoneCmds", "MapCmds", "TeleportMapCmds", "RebirthCmds", "EggCmds", "HatchingCmds",
+		"PetCmds", "PotionCmds", "FruitCmds", "CurrencyCmds", "UpgradeCmds", "EnchantCmds", "LoginStreakCmds", "InstancingCmds",
+		"TradingPlazaCmds", "FFlags", "MasteryCmds"}) do
+		M[name] = req(Client:FindFirstChild(name))
+	end
+	for _, name in ipairs({"ZonesUtil", "WorldsUtil", "RanksUtil"}) do
+		M[name] = req(Util and Util:FindFirstChild(name))
+	end
+	M.Directory = req(Library:FindFirstChild("Directory"))
+	M.Balancing = req(Library:FindFirstChild("Balancing"))
+	M.Variables = req(Library:FindFirstChild("Variables"))
+	M.Hatching = req(Types and Types:FindFirstChild("Hatching"))
+	local bal = Library:FindFirstChild("Balancing")
+	local priceFn = req(bal and bal:FindFirstChild("CalcEggPricePlayer"))
+	M.CalcEggPricePlayer = type(priceFn) == "function" and priceFn or nil
+end
+assert(M.Save and M.Network and M.Directory and M.Balancing and M.ZoneCmds and M.EggCmds and M.HatchingCmds,
+	"[ps99 hub] game modules not found - the game changed?")
+local AUTO_HATCH = M.Hatching and M.Hatching.Options and M.Hatching.Options.AUTO or 1
+
+-- remotes, through the game's own Network module (the same path, checks and logging as the game's calls)
+local function invoke(name, ...) return timed(10, M.Network.Invoke, name, ...) end -- ok, results...
+local function fire(name, ...) G(M.Network.Fire, name, ...) end
+
+-- a feature flag the game checks before the same action ("Sorry! This is disabled right now")
+local function flagOn(key)
+	local F = M.FFlags
+	if not (F and F.Keys and F.Keys[key] ~= nil) then return true end -- can't tell: let the server decide
+	local ok, v = G(F.Get, F.Keys[key])
+	return not ok or v and true or false
+end
+
+local function save()
+	local ok, d = G(M.Save.Get)
+	return ok and type(d) == "table" and d or nil
+end
+local function coins(currency)
+	return tonumber(V(M.CurrencyCmds and M.CurrencyCmds.Get, currency)) or 0
+end
+local function worldNumber()
+	return tonumber(V(M.WorldsUtil and M.WorldsUtil.GetWorldNumber)) or 1
+end
+
+local function things() return workspace:FindFirstChild("__THINGS") end
+local function character() return LocalPlayer.Character end
+local function rootPart() local c = character() return c and c:FindFirstChild("HumanoidRootPart") end
+local function humanoid() local c = character() return c and c:FindFirstChildOfClass("Humanoid") end
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+
+local function short(n)
+	n = tonumber(n) or 0
+	if n ~= n or n == math.huge then return "?" end
+	local units = {{1e18, "Qi"}, {1e15, "Qa"}, {1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e3, "K"}}
+	for _, u in ipairs(units) do
+		if math.abs(n) >= u[1] then return (("%.2f%s"):format(n / u[1], u[2]):gsub("%.?0+([A-Za-z]+)$", "%1")) end
+	end
+	return tostring(math.floor(n))
+end
+
+---------------------------------------------------------------- settings (the UI below keeps these in sync)
+
+local alive = true
+local S = {
+	bestArea = true, collect = true, -- farming
+	zones = true, rebirth = true, -- progress
+	hatch = true, hatchShare = 50, equipBest = true, -- hatching: % of your coins + income eggs may use
+	potions = true, potionMaxTier = 10, fruits = true, rewards = true,
+}
+local stats = {zones = 0, rebirths = 0, sweeps = 0, batches = 0, eggs = 0, equips = 0, potions = 0, fruits = 0,
+	gifts = 0, rankRewards = 0, streaks = 0}
+local info = {} -- what the loops found out, for the labels
+local activity = "starting"
+local reported = {}
+local function report(name, err)
+	local key = name .. tostring(err)
+	if not reported[key] then
+		reported[key] = true
+		warn("[ps99 hub] " .. name .. ": " .. tostring(err))
+	end
+end
+
+---------------------------------------------------------------- areas
+
+local zonesByNumber = {}
+for _, z in pairs(M.Directory.Zones or {}) do
+	if type(z) == "table" and tonumber(z.ZoneNumber) and z._id then zonesByNumber[z.ZoneNumber] = z end
+end
+local function ownsZone(d, id) return d and d.UnlockedZones and d.UnlockedZones[id] == true end
+-- your highest area in the world you're in
+local function bestZone(d)
+	local world, best = worldNumber(), nil
+	for n, z in pairs(zonesByNumber) do
+		if z.WorldNumber == world and ownsZone(d, z._id) and (not best or n > best.ZoneNumber) then best = z end
+	end
+	if not best then -- a world's spawn isn't always listed as bought: the area you're in, then
+		local here = V(M.MapCmds and M.MapCmds.GetCurrentZone)
+		local z = here and M.Directory.Zones[here]
+		if type(z) == "table" and z.WorldNumber == world then best = z end
+	end
+	return best
+end
+local function highestOwnedNumber(d)
+	local best = 0
+	for n, z in pairs(zonesByNumber) do
+		if n > best and ownsZone(d, z._id) then best = n end
+	end
+	return best
+end
+-- the next area to buy, if it's in this world (the game won't sell another world's areas from here)
+local function nextZone()
+	local ok, _, dir = G(M.ZoneCmds.GetNextZone)
+	if ok and type(dir) == "table" and dir._id and dir.WorldNumber == worldNumber() then return dir end
+	return nil
+end
+
+local function inside(part, pos, margin)
+	local rel = part.CFrame:PointToObjectSpace(pos)
+	return math.abs(rel.X) <= part.Size.X / 2 + margin and math.abs(rel.Z) <= part.Size.Z / 2 + margin
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+pcall(function() rayParams.RespectCanCollide = true end) -- the invisible area boxes aren't floors
+local function groundAt(pos)
+	local ignore = {}
+	local c = character()
+	if c then table.insert(ignore, c) end
+	for _, n in ipairs({"__THINGS", "__DEBRIS"}) do
+		local f = workspace:FindFirstChild(n)
+		if f then table.insert(ignore, f) end
+	end
+	rayParams.FilterDescendantsInstances = ignore
+	local hit = workspace:Raycast(pos + Vector3.new(0, 25, 0), Vector3.new(0, -120, 0), rayParams)
+	return hit and hit.Position or nil
+end
+
+-- the area box to stand in. Spawn areas have a second box far away, so: the nearest box when you're
+-- around (the area teleport lands you by its main one), else the one with the most of the area's coins
+local function pickFarmPart(zoneId)
+	local folder = V(M.ZonesUtil and M.ZonesUtil.GetBreakableZones, zoneId)
+	if typeof(folder) ~= "Instance" then return nil end
+	local brk = things() and things():FindFirstChild("Breakables")
+	local root = rootPart()
+	local parts = {}
+	for _, p in ipairs(folder:GetChildren()) do
+		if p:IsA("BasePart") then table.insert(parts, p) end
+	end
+	local nearest, nearestD
+	for _, p in ipairs(parts) do
+		local d = root and flat(p.Position - root.Position).Magnitude or math.huge
+		if not nearestD or d < nearestD then nearest, nearestD = p, d end
+	end
+	if nearest and nearestD <= 300 then return nearest end
+	local best, bestN
+	for _, p in ipairs(parts) do
+		local n = 0
+		if brk then
+			for _, b in ipairs(brk:GetChildren()) do
+				if b:IsA("Model") and b:GetAttribute("ParentID") == zoneId and inside(p, b:GetPivot().Position, 8) then n += 1 end
+			end
+		end
+		if not best or n > bestN then best, bestN = p, n end
+	end
+	return best
+end
+
+local farm = {zone = nil, part = nil, spot = nil, at = 0}
+local function refreshFarm(d)
+	local z = bestZone(d)
+	if not z then return nil end
+	if farm.zone ~= z._id or not (farm.part and farm.part.Parent) or os.clock() - farm.at > 30 then
+		local part = pickFarmPart(z._id)
+		farm.zone, farm.part, farm.at = z._id, part, os.clock()
+		farm.spot = part and ((groundAt(part.Position) or part.Position) + Vector3.new(0, 3, 0)) or nil
+	end
+	return z
+end
+
+---------------------------------------------------------------- moving (walking, and the game's own area teleport)
+
+-- normal walking along a computed path; returns true on arrival (or when stopWhen() says so)
+local function walkTo(goal, arrive, timeout, stopWhen)
+	arrive = arrive or 3
+	local hum, root = humanoid(), rootPart()
+	if not (hum and root) then return false end
+	local started = os.clock()
+	local best, bestAt = math.huge, os.clock()
+	local wps, wi, planning = nil, 0, false
+	local function plan()
+		if planning then return end
+		planning = true
+		local from = root.Position
+		task.spawn(function()
+			local to = goal
+			local v = goal - from
+			if flat(v).Magnitude > 250 then to = from + v.Unit * 250 end -- long trips: plan in pieces
+			local path = PathfindingService:CreatePath({AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6})
+			local ok = pcall(function() path:ComputeAsync(from, to) end)
+			E()
+			if ok and path.Status == Enum.PathStatus.Success then wps, wi = path:GetWaypoints(), 1 else wps = nil end
+			planning = false
+		end)
+	end
+	plan()
+	while alive do
+		hum, root = humanoid(), rootPart()
+		if not (hum and root) or hum.Health <= 0 then return false end
+		if stopWhen and stopWhen() then hum:MoveTo(root.Position) return true end
+		local pos = root.Position
+		local d = flat(goal - pos).Magnitude
+		if d <= arrive then hum:MoveTo(pos) return true end
+		if os.clock() - started > (timeout or 30) then hum:MoveTo(pos) return false end
+		if d < best - 1 then best, bestAt = d, os.clock() end
+		local stuck = os.clock() - bestAt
+		if stuck > 1 then hum.Jump = true end
+		if stuck > 2.5 and not planning then bestAt = os.clock() plan() end
+		local aim = goal
+		if wps then
+			while wi <= #wps and flat(wps[wi].Position - pos).Magnitude < 4 do wi += 1 end
+			if wi > #wps then
+				wps = nil
+				if d > 20 then plan() end
+			else
+				aim = wps[wi].Position
+				if wps[wi].Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+			end
+		end
+		hum:MoveTo(aim)
+		task.wait(0.1)
+		E()
+	end
+	return false
+end
+
+-- the teleport map's own area teleport (what the map button does); unlocked at rebirth 1
+local lastTeleport = 0
+local function zoneTeleport(zoneId)
+	local T = M.TeleportMapCmds
+	if not T or os.clock() - lastTeleport < 6 then return false end
+	if V(M.MapCmds and M.MapCmds.GetCurrentZone) == zoneId then return false end -- "You're already here!"
+	if V(T.UnlockedTeleport) == false then return false end
+	local okC, can = G(T.CanTeleportTo, zoneId)
+	if okC and can == false then return false end
+	lastTeleport = os.clock()
+	local root = rootPart()
+	local before = root and root.Position
+	local ok, res = timed(15, T.TeleportZones, zoneId)
+	local t0 = os.clock()
+	while os.clock() - t0 < 6 do -- the server moves the character a moment later
+		root = rootPart()
+		if root and before and (root.Position - before).Magnitude > 40 then break end
+		task.wait(0.2)
+	end
+	task.wait(1)
+	E()
+	return ok and res and true or false
+end
+
+---------------------------------------------------------------- orbs + lootbags
+
+-- what the game's orb code uses: 20 studs, plus the Magnet upgrade and enchant (Super Magnet = the whole area)
+local function pickupRange()
+	local up = tonumber(V(M.UpgradeCmds and M.UpgradeCmds.GetPower, "Magnet")) or 0
+	local en = tonumber(V(M.EnchantCmds and M.EnchantCmds.GetPower, "Magnet")) or 0
+	local super = (tonumber(V(M.EnchantCmds and M.EnchantCmds.GetPower, "Super Magnet")) or 0) > 0
+	return 20 + up + en, super
+end
+
+local orbTries = setmetatable({}, {__mode = "k"}) -- orb -> walks toward it (some sit where nobody gets)
+local function strayOrbs(part, range)
+	local root = rootPart()
+	local th = things()
+	local list = {}
+	if not (root and th and part) then return list end
+	for _, folderName in ipairs({"Orbs", "Lootbags"}) do
+		local f = th:FindFirstChild(folderName)
+		if f then
+			for _, o in ipairs(f:GetChildren()) do
+				local p = (o:IsA("BasePart") and o.Position) or (o:IsA("Model") and o:GetPivot().Position) or nil
+				if p and (orbTries[o] or 0) < 2 and inside(part, p, 12) and flat(p - root.Position).Magnitude > range - 4 then
+					table.insert(list, {orb = o, pos = p})
+				end
+			end
+		end
+	end
+	return list
+end
+
+-- walk over to the orbs out of reach (nearest first) until the magnet pulls them in; pets follow along
+local function sweep(range)
+	local t0 = os.clock()
+	local counted = false
+	while alive and S.collect and os.clock() - t0 < 25 do
+		local root = rootPart()
+		if not root then return end
+		local stray = strayOrbs(farm.part, range)
+		if #stray == 0 then return end
+		if not counted then counted = true stats.sweeps += 1 end
+		local target, bestD
+		for _, s in ipairs(stray) do
+			local dd = flat(s.pos - root.Position).Magnitude
+			if not bestD or dd < bestD then target, bestD = s, dd end
+		end
+		activity = ("collecting %d orbs out of reach"):format(#stray)
+		orbTries[target.orb] = (orbTries[target.orb] or 0) + 1
+		walkTo(target.pos, math.max(4, range - 12), 8)
+		task.wait(0.4)
+	end
+end
+
+---------------------------------------------------------------- hatching
+
+local hatchBudget -- coins eggs may still use (nil until the first reading)
+local function eggPrice(egg)
+	local p = M.CalcEggPricePlayer and tonumber(V(M.CalcEggPricePlayer, egg, LocalPlayer))
+	return p or tonumber(V(M.Balancing.CalcEggPrice, egg)) or math.huge
+end
+-- your best egg in this world: the highest one the game says you can buy
+local function bestEgg()
+	local top = tonumber(V(M.EggCmds.GetHighestEggNumberAvailable)) or 0
+	local world, best = worldNumber(), nil
+	for _, e in pairs(M.Directory.Eggs or {}) do
+		if type(e) == "table" and tonumber(e.eggNumber) and e.eggNumber <= top and e.worldNumber == world and e.currency
+			and not e.isCardPack and (not best or e.eggNumber > best.eggNumber) then
+			best = e
+		end
+	end
+	return best
+end
+local function eggStand(egg)
+	local th = things()
+	local eggs = th and th:FindFirstChild("Eggs")
+	local name = V(M.WorldsUtil and M.WorldsUtil.GetEggsModelName)
+	local folder = eggs and name and eggs:FindFirstChild(tostring(name))
+	if not folder then return nil end
+	local prefix = tostring(egg.eggNumber) .. " "
+	for _, m in ipairs(folder:GetChildren()) do
+		if m:IsA("Model") and m.Name:sub(1, #prefix) == prefix then return m, folder end
+	end
+	return nil
+end
+local function standPos(m) return m.PrimaryPart and m.PrimaryPart.Position or m:GetPivot().Position end
+-- where to stand: within the game's 20-stud auto hatch reach, and clearly nearer this egg than its
+-- neighbours (the game stops auto hatch when another egg is the nearest one)
+local function hatchSpot(m, folder)
+	local mine = standPos(m)
+	local others = {}
+	for _, o in ipairs(folder:GetChildren()) do
+		if o ~= m and o:IsA("Model") then table.insert(others, standPos(o)) end
+	end
+	local root = rootPart()
+	local from = root and root.Position or mine
+	local bestP, bestScore
+	for i = 0, 15 do
+		local a = i / 16 * math.pi * 2
+		for _, r in ipairs({6, 9, 12}) do
+			local g = groundAt(mine + Vector3.new(math.cos(a) * r, 0, math.sin(a) * r))
+			if g then
+				local p = g + Vector3.new(0, 3, 0)
+				local dMine = (p - mine).Magnitude
+				local dOther = math.huge
+				for _, o in ipairs(others) do dOther = math.min(dOther, (p - o).Magnitude) end
+				if dMine <= 15 and dOther - dMine >= 3 then
+					local score = flat(p - from).Magnitude
+					if not bestScore or score < bestScore then bestP, bestScore = p, score end
+				end
+			end
+		end
+	end
+	return bestP
+end
+local function nearEgg(m)
+	local root = rootPart()
+	return root and m and m.Parent and (root.Position - standPos(m)).Magnitude <= 18
+end
+
+-- the coins buying areas may use: everything but the hatch budget (when hatching is on)
+local function zoneShare(currency)
+	local c = coins(currency)
+	return c - ((S.hatch and hatchBudget) or 0)
+end
+
+local lastZoneTry = 0
+local function zoneStep()
+	info.zoneBlock = nil
+	local dir = nextZone()
+	info.nextZone = dir
+	if not dir then return false end
+	local price = tonumber(V(M.Balancing.CalcGatePrice, dir)) or math.huge
+	info.nextPrice = price
+	if not S.zones then return false end
+	if S.hatch and hatchBudget == nil then return false end -- the split isn't known yet (first second)
+	local have = coins(dir.Currency)
+	local wipe = M.Variables and M.Variables.WipeCoinsGateNumber
+	if wipe and dir.ZoneNumber == wipe and have > price * 3 then
+		-- this gate takes whatever you have above 3x its price: spend the rest on eggs first
+		info.zoneBlock = "gate takes your extra coins: hatching first"
+		hatchBudget = math.max(hatchBudget or 0, have - price * 3)
+		return false
+	end
+	if zoneShare(dir.Currency) < price then return false end
+	if V(M.ZoneCmds.HasCompletedNextZoneQuests) == false then info.zoneBlock = "the area's quests come first" return false end
+	if flagOn("Zones_RequireRebirth") and M.RebirthCmds then
+		local nr = V(M.RebirthCmds.GetNextRebirth)
+		if type(nr) == "table" and nr.ZoneNumberRequired and nr.ZoneNumberRequired < dir.ZoneNumber then
+			info.zoneBlock = ("needs rebirth %s first"):format(tostring(nr.RebirthNumber))
+			return false
+		end
+	end
+	if not flagOn("ZoneUnlocking") or os.clock() - lastZoneTry < 3 then return false end
+	lastZoneTry = os.clock()
+	local ok, bought, msg = invoke("Zones_RequestPurchase", dir._id)
+	if ok and bought then
+		stats.zones += 1
+		farm.at = 0
+		if Window then Window:Notify(("bought area %d: %s"):format(dir.ZoneNumber, dir._id), "ok", 4) end
+		return true
+	end
+	info.zoneBlock = tostring(msg or (ok and "refused" or bought) or "refused")
+	return false
+end
+
+local lastRebirthTry = 0
+local function rebirthStep(d)
+	if not (S.rebirth and M.RebirthCmds) then return end
+	local nr = V(M.RebirthCmds.GetNextRebirth)
+	info.nextRebirth = type(nr) == "table" and nr or nil
+	if not info.nextRebirth or not nr.ZoneNumberRequired or highestOwnedNumber(d) < nr.ZoneNumberRequired then return end
+	if os.clock() - lastRebirthTry < 15 then return end
+	lastRebirthTry = os.clock()
+	local ok, done, msg = timed(10, M.RebirthCmds.Rebirth, nr._id)
+	if ok and done then
+		stats.rebirths += 1
+		farm.at = 0
+		if Window then Window:Notify("rebirth " .. tostring(nr.RebirthNumber), "ok", 5) end
+	else
+		report("rebirth", msg or done)
+	end
+end
+
+local lastEquip = 0
+local function equipBest(force)
+	if not (S.equipBest and M.PetCmds) then return end
+	if V(M.PetCmds.IsAutoEquipEnabled) then return end -- the game does it already
+	if not force and os.clock() - lastEquip < 600 then return end
+	lastEquip = os.clock()
+	G(M.PetCmds.EquipBest)
+	stats.equips += 1
+end
+
+local function batchCost(egg)
+	local amount = math.max(1, tonumber(V(M.EggCmds.GetMaxHatch)) or 1)
+	return eggPrice(egg) * amount, amount
+end
+
+-- one trip to the egg: walk there, hatch with the game's auto hatch until the budget's spent, come back
+local hatchHold = 0 -- os.clock() until which no new trip starts (after a refusal)
+local function hatchTrip(egg)
+	local m, folder = eggStand(egg)
+	if not m then info.hatchBlock = "egg stand not loaded" hatchHold = os.clock() + 30 return end
+	local spot = hatchSpot(m, folder)
+	if not spot then info.hatchBlock = "no spot near the egg" hatchHold = os.clock() + 60 return end
+	local cur = egg.currency
+	activity = "walking to the " .. tostring(egg.name or egg._id)
+	if not walkTo(spot, 2, 60) or not nearEgg(m) then
+		info.hatchBlock = "couldn't reach the egg"
+		hatchHold = os.clock() + 60
+		return
+	end
+	-- a new egg stands green until you unlock it at the stand (one unlock opens every egg your areas reached);
+	-- the game only offers hatching after that, so do the same
+	if V(M.EggCmds.IsEggLocked, egg._id) == true and M.EggCmds.RequestUnlock then
+		activity = "unlocking the " .. tostring(egg.name or egg._id)
+		local ok, unlocked = timed(10, M.EggCmds.RequestUnlock, egg.name or egg._id)
+		task.wait(3) -- the unlock animation
+		E()
+		if not (ok and unlocked) or V(M.EggCmds.IsEggLocked, egg._id) == true then
+			info.hatchBlock = "couldn't unlock the egg"
+			hatchHold = os.clock() + 120
+			return
+		end
+	end
+	local cost, amount = batchCost(egg)
+	local function start()
+		if not V(M.HatchingCmds.IsEnabled, AUTO_HATCH) then G(M.HatchingCmds.Enable, AUTO_HATCH) end
+		G(M.HatchingCmds.SetupEgg, egg, amount)
+		local ok, hatched, msg = timed(15, M.HatchingCmds.AttemptHatch)
+		if not (ok and hatched) then info.hatchBlock = tostring(msg or hatched or "refused") end
+		return ok and hatched
+	end
+	info.hatchBlock = nil
+	local last = coins(cur)
+	local lastSpend = os.clock()
+	local fails = 0
+	if not start() then fails += 1 end
+	while alive and S.hatch and fails < 3 do
+		activity = ("hatching %s x%d · %s budget left"):format(tostring(egg.name or egg._id), amount, short(hatchBudget))
+		local c = coins(cur)
+		if c < last then
+			local spent = last - c
+			hatchBudget = (hatchBudget or 0) - spent
+			local n = math.floor(spent / math.max(1, eggPrice(egg)) + 0.5)
+			stats.eggs += n
+			stats.batches += math.max(1, math.floor(n / amount + 0.5))
+			lastSpend = os.clock()
+		end
+		last = c
+		if (hatchBudget or 0) < cost or c < cost then break end
+		if not nearEgg(m) then info.hatchBlock = "moved away from the egg" break end
+		-- the game keeps hatching on its own while auto hatch is on; if it stopped, start the next batch
+		if not V(M.HatchingCmds.IsHatching) or os.clock() - lastSpend > 15 then
+			if start() then lastSpend = os.clock() else fails += 1 task.wait(2) end
+		end
+		task.wait(0.5)
+		E()
+	end
+	if fails >= 3 then hatchHold = os.clock() + 120 end
+	if V(M.HatchingCmds.IsHatching) then G(M.HatchingCmds.StopHatching) end
+	task.wait(1)
+	equipBest(true)
+end
+
+---------------------------------------------------------------- rewards + items (no walking)
+
+local lastGift, lastRank, lastStreak, lastItem = 0, 0, 0, 0
+local rankTried = {}
+local function rewardStep(d)
+	if not S.rewards then return end
+	-- playtime gifts (the gift button): each one once its wait is over
+	if flagOn("FreeGifts") and os.clock() - lastGift > 2 then
+		local gifts = {}
+		for _, g in pairs(M.Directory.FreeGifts or {}) do
+			if type(g) == "table" and g.Id then gifts[g.Id] = g end
+		end
+		local played = tonumber(d.FreeGiftsTime) or 0
+		for id, g in pairs(gifts) do
+			if played >= (tonumber(g.WaitTime) or math.huge) and not table.find(d.FreeGiftsRedeemed or {}, id) then
+				lastGift = os.clock()
+				local ok, got = invoke("Redeem Free Gift", id)
+				if ok and got then stats.gifts += 1 end
+				return
+			end
+		end
+	end
+	-- rank rewards you've earned the stars for (the rank-up itself is the server's)
+	if M.RanksUtil and flagOn("RankRewards") and os.clock() - lastRank > 2 then
+		local rankId = V(M.RanksUtil.RankIDFromNumber, d.Rank)
+		local rank = rankId and M.Directory.Ranks and M.Directory.Ranks[rankId]
+		if type(rank) == "table" and type(rank.Rewards) == "table" then
+			local sum, stars = 0, tonumber(d.RankStars) or 0
+			for i, r in ipairs(rank.Rewards) do
+				sum += tonumber(r.StarsRequired) or 0
+				local key = tostring(d.Rank) .. ":" .. i
+				if sum <= stars and (d.RedeemedRankRewards or {})[tostring(i)] == nil and os.clock() - (rankTried[key] or -99) > 30 then
+					lastRank, rankTried[key] = os.clock(), os.clock()
+					fire("Ranks_ClaimReward", i)
+					stats.rankRewards += 1
+					return
+				end
+			end
+		end
+	end
+	-- the daily login streak
+	if M.LoginStreakCmds and os.clock() - lastStreak > 30 and V(M.LoginStreakCmds.GetStreak) and V(M.LoginStreakCmds.CanClaim) then
+		lastStreak = os.clock()
+		local ok, got = invoke("Login Streaks: Claim")
+		if ok and got then stats.streaks += 1 end
+	end
+end
+
+local potionTried = {} -- potion kind -> os.clock() of the last try (one that didn't start waits 5 minutes)
+local tierAllowed = {} -- tier -> can you drink it (Potions Mastery gates the high tiers)
+local function canDrink(tier)
+	if tierAllowed[tier] == nil then
+		-- the game's own check before its Consume button sends anything
+		if M.MasteryCmds and M.MasteryCmds.CanUsePotion then
+			local ok, can = G(M.MasteryCmds.CanUsePotion, tier)
+			tierAllowed[tier] = ok and can == true
+		else
+			tierAllowed[tier] = tier <= 7 -- can't ask: stay with the tiers everyone may drink
+		end
+		task.delay(300, function() tierAllowed[tier] = nil end) -- mastery levels go up
+	end
+	return tierAllowed[tier]
+end
+local function itemStep(d)
+	if os.clock() - lastItem < 2 then return end
+	local inv = d.Inventory or {}
+	-- potions: one of each kind running, the best tier you're allowed to drink (and allow in the slider)
+	if S.potions and M.PotionCmds then
+		local best = {}
+		for uid, it in pairs(inv.Potion or {}) do
+			local tier = tonumber(it.tn) or 1
+			if it.id and tier <= S.potionMaxTier and (not best[it.id] or tier > best[it.id].tier) and canDrink(tier) then
+				best[it.id] = {uid = uid, tier = tier}
+			end
+		end
+		local active = d.Potions or {}
+		for id, b in pairs(best) do
+			local running = false
+			for _, left in pairs(active[id] or {}) do
+				if (tonumber(left) or 0) > 0 then running = true end
+			end
+			if not running and os.clock() - (potionTried[id] or -1e9) > 300 then
+				lastItem, potionTried[id] = os.clock(), os.clock()
+				G(M.PotionCmds.Consume, b.uid, 1)
+				stats.potions += 1
+				return
+			end
+		end
+	end
+	-- fruits: fill each fruit's queue (the game says how many more fit)
+	if S.fruits and M.FruitCmds and flagOn("EatingFruits") then
+		for uid in pairs(inv.Fruit or {}) do
+			local n = tonumber(V(M.FruitCmds.GetMaxConsume, uid)) or 0
+			if n > 0 then
+				lastItem = os.clock()
+				G(M.FruitCmds.Consume, uid, n)
+				stats.fruits += n
+				return
+			end
+		end
+	end
+end
+
+---------------------------------------------------------------- income (what the hatch budget grows by)
+
+local income = {last = nil, currency = nil, rate = 0}
+local function trackIncome(d)
+	local z = bestZone(d)
+	local cur = z and z.Currency
+	if not cur then return end
+	local c = coins(cur)
+	if hatchBudget == nil or income.currency ~= cur then
+		-- the first reading in this world: this share of what you have
+		hatchBudget = c * S.hatchShare / 100
+		income.last, income.currency = c, cur
+		return
+	end
+	local delta = c - income.last
+	if delta > 0 then
+		hatchBudget += delta * S.hatchShare / 100
+		income.rate = income.rate * 0.9 + delta * 0.1
+	else
+		income.rate = income.rate * 0.9
+	end
+	hatchBudget = math.clamp(hatchBudget, 0, c)
+	income.last = c
+	info.currency, info.coins = cur, c
+end
+
+---------------------------------------------------------------- the brain: one thing at a time
+
+local lastSweep = 0
+local function pausedReason()
+	if M.InstancingCmds and V(M.InstancingCmds.IsInInstance) then return "inside an instance (back in the world it goes on)" end
+	if M.TradingPlazaCmds and V(M.TradingPlazaCmds.IsOnTradingPlaza) then return "on the trading plaza" end
+	if not rootPart() then return "waiting for your character" end
+	return nil
+end
+
+local function brainStep()
+	local why = pausedReason()
+	if why then activity = "paused: " .. why return end
+	local d = save()
+	if not d then activity = "waiting for your save" return end
+	-- (buying areas and rebirths run in the chores loop: they need no walking, so no walk holds them up)
+	-- hatching: once the budget covers a couple of full hatches of your best egg
+	local egg = bestEgg()
+	info.egg = egg
+	if egg then info.batchCost = batchCost(egg) end
+	if S.hatch and egg and os.clock() > hatchHold and hatchBudget and info.batchCost
+		and hatchBudget >= info.batchCost * 2 and coins(egg.currency) >= info.batchCost then
+		hatchTrip(egg)
+		return
+	end
+	-- farming: stand in your best area
+	if not S.bestArea then activity = "farming where you stand" return end
+	local z = refreshFarm(d)
+	if not (z and farm.spot) then activity = "no area to farm in this world" return end
+	local root = rootPart()
+	local dist = flat(farm.spot - root.Position).Magnitude
+	local target = farm.zone
+	local function moved() return farm.zone ~= target or farm.at == 0 end -- a new area got bought meanwhile
+	if dist > 300 then
+		activity = "teleporting to " .. z._id
+		if not zoneTeleport(z._id) then walkTo(farm.spot, 6, 30, moved) end
+		farm.at = 0 -- choose the area box again once it's loaded
+		return
+	end
+	if S.collect and os.clock() - lastSweep > 4 then
+		lastSweep = os.clock()
+		local range, super = pickupRange()
+		if not super and #strayOrbs(farm.part, range) > 0 then sweep(range) end
+	end
+	root = rootPart()
+	if root and flat(farm.spot - root.Position).Magnitude > 10 then
+		activity = "walking to " .. z._id
+		walkTo(farm.spot, 5, 40, moved)
+	else
+		activity = "farming " .. z._id
+	end
+end
+
+local function choresStep()
+	if pausedReason() then return end
+	local d = save()
+	if not d then return end
+	trackIncome(d)
+	zoneStep()
+	rebirthStep(d)
+	rewardStep(d)
+	itemStep(d)
+	equipBest(false)
+end
+
+---------------------------------------------------------------- UI
+
+Window = Phosphor:CreateWindow({
+	Name = "ps99_hub",
+	ConfigName = "ps99hub", -- workspace/phosphor/ps99hub_<slot>.json
+	-- what auto_reload runs after a teleport (world changes are teleports too): the latest version from
+	-- GitHub (?t= skips GitHub's 5-minute cache)
+	Reload = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/EyeSaberYT/PhosphorHub/main/games/PetSimulator99.lua?t=" .. os.time()))()',
+	HideKey = Enum.KeyCode.RightShift,
+	Width = 470,
+	Height = 500,
+})
+getgenv().__ps99hub = {} -- the controls (also the debug handle)
+local H = getgenv().__ps99hub
+local UI = {}
+
+do
+	local Farm = Window:Tab("farm")
+	Farm:Section("farming")
+	H.bestArea = Farm:Toggle({Name = "best_area", Desc = "stands in your best area (your pets farm it)", Default = true, Callback = function(on) S.bestArea = on end})
+	H.collect = Farm:Toggle({Name = "collect_orbs", Desc = "walks to orbs + lootbags out of reach", Default = true, Callback = function(on) S.collect = on end})
+	Farm:Section("progress")
+	H.zones = Farm:Toggle({Name = "buy_areas", Desc = "buys the next area with its share of your coins", Default = true, Callback = function(on) S.zones = on end})
+	H.rebirth = Farm:Toggle({Name = "auto_rebirth", Desc = "rebirths when the game offers one", Default = true, Callback = function(on) S.rebirth = on end})
+	Farm:Section("live")
+	UI.status = Farm:Label("status: -")
+	UI.coins = Farm:Label("coins: -")
+	UI.area = Farm:Label("area: -")
+	UI.session = Farm:Label("session: -")
+end
+
+do
+	local Hatch = Window:Tab("hatch")
+	Hatch:Section("eggs (the game's own auto hatch)")
+	H.hatch = Hatch:Toggle({Name = "auto_hatch", Desc = "hatches your best egg, then walks back", Default = true, Callback = function(on) S.hatch = on end})
+	Hatch:Slider({Name = "hatch_share", Desc = "% of your coins + income eggs may use", Min = 5, Max = 95, Step = 5, Default = 50,
+		Callback = function(v)
+			if hatchBudget and income.last and v ~= S.hatchShare then hatchBudget = income.last * v / 100 end -- a new split, from now on
+			S.hatchShare = v
+		end})
+	H.equipBest = Hatch:Toggle({Name = "equip_best", Desc = "equips your best pets after hatching", Default = true, Callback = function(on) S.equipBest = on end})
+	Hatch:Section("live")
+	UI.egg = Hatch:Label("egg: -")
+	UI.hatch = Hatch:Label("hatched: -")
+end
+
+local afkConn
+local function setAntiAfk(on)
+	if afkConn then afkConn:Disconnect() afkConn = nil end
+	if on then
+		afkConn = LocalPlayer.Idled:Connect(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end
+end
+
+do
+	local Items = Window:Tab("items")
+	Items:Section("boosts from your inventory")
+	H.potions = Items:Toggle({Name = "potions", Desc = "keeps one potion of each kind running", Default = true, Callback = function(on) S.potions = on end})
+	Items:Slider({Name = "potion_max_tier", Desc = "never uses potions above this tier", Min = 1, Max = 10, Step = 1, Default = 10, Callback = function(v) S.potionMaxTier = v end})
+	H.fruits = Items:Toggle({Name = "fruits", Desc = "keeps every fruit's queue full", Default = true, Callback = function(on) S.fruits = on end})
+	Items:Section("rewards")
+	H.rewards = Items:Toggle({Name = "claim_rewards", Desc = "free gifts, rank rewards, login streak", Default = true, Callback = function(on) S.rewards = on end})
+	Items:Section("afk")
+	H.afk = Items:Toggle({Name = "anti_afk", Desc = "no idle kick", Default = true, Callback = setAntiAfk})
+	Items:Section("live")
+	UI.items = Items:Label("items: -")
+end
+setAntiAfk(true)
+
+-- debug helpers (getgenv().__ps99hub)
+H.stats, H.S, H.info, H.farm = stats, S, info, farm
+function H.debug()
+	local range, super = pickupRange()
+	return {
+		activity = activity, world = worldNumber(), zone = farm.zone, budget = hatchBudget, rate = income.rate,
+		next = info.nextZone and info.nextZone._id, nextPrice = info.nextPrice, zoneBlock = info.zoneBlock,
+		egg = info.egg and info.egg._id, batchCost = info.batchCost, hatchBlock = info.hatchBlock,
+		range = range, super = super, stray = farm.part and #strayOrbs(farm.part, range) or -1,
+	}
+end
+
+local function infoStep()
+	local cur = info.currency
+	local c = info.coins or 0
+	UI.status.Text = "status: " .. activity
+	UI.coins.Text = ("coins: %s %s · ~+%s/s"):format(short(c), tostring(cur or "?"), short(income.rate))
+	local nz = info.nextZone
+	local z = farm.zone and M.Directory.Zones[farm.zone]
+	UI.area.Text = ("area: %s%s · next: %s"):format(z and (z.ZoneNumber .. " ") or "", tostring(farm.zone or "-"),
+		nz and ("%s for %s%s"):format(nz._id, short(info.nextPrice), info.zoneBlock and (" (" .. info.zoneBlock .. ")") or "") or "none in this world")
+	UI.session.Text = ("session: %d areas · %d rebirths · %d orb runs · %d gifts · %d rank rewards"):format(
+		stats.zones, stats.rebirths, stats.sweeps, stats.gifts, stats.rankRewards)
+	local egg = info.egg
+	UI.egg.Text = egg and ("egg: %s · %s a hatch · budget %s%s"):format(tostring(egg.name or egg._id), short(info.batchCost),
+		short(hatchBudget), info.hatchBlock and (" (" .. info.hatchBlock .. ")") or "") or "egg: none in this world"
+	UI.hatch.Text = ("hatched: %d eggs in %d hatches · equip best x%d"):format(stats.eggs, stats.batches, stats.equips)
+	UI.items.Text = ("items: %d potions · %d fruits used · %d login streaks"):format(stats.potions, stats.fruits, stats.streaks)
+	Window:SetStatus(("%s %s · %s"):format(short(c), tostring(cur or ""), tostring(farm.zone or "-")))
+end
+
+-- the loops wait a moment first: the library applies your saved settings right after the window is
+-- built, and acting before that means acting on the defaults
+local SETTINGS_SETTLE = 0.5
+task.spawn(function()
+	task.wait(SETTINGS_SETTLE)
+	while alive do
+		E()
+		local ok, err = pcall(brainStep)
+		if not ok then report("brain", err) task.wait(1) end
+		task.wait(0.2)
+	end
+end)
+task.spawn(function()
+	task.wait(SETTINGS_SETTLE)
+	while alive do
+		E()
+		local ok, err = pcall(choresStep)
+		if not ok then report("chores", err) end
+		task.wait(1)
+	end
+end)
+Window:Track(RunService.Heartbeat:Connect(function()
+	E()
+	local now = os.clock()
+	if now - (H._info or 0) >= 0.5 then
+		H._info = now
+		local ok, err = pcall(infoStep)
+		if not ok then report("info", err) end
+	end
+end))
+
+Window:Track(LocalPlayer.CharacterAdded:Connect(function()
+	activity = "respawned"
+	farm.at = 0
+end))
+
+Window:OnUnload(function()
+	alive = false
+	setAntiAfk(false)
+	if V(M.HatchingCmds.IsHatching) then G(M.HatchingCmds.StopHatching) end
+	local hum, root = humanoid(), rootPart()
+	if hum and root then hum:MoveTo(root.Position) end
+end)
+
+Window:Notify("ps99_hub loaded · " .. Phosphor.KeyName(Window.hideKey) .. " to hide", "ok", 5)

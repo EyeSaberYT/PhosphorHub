@@ -20,6 +20,7 @@ the window.
 |---|---|---|
 | Steal an Anime Girl Card | [`games/StealAnAnimeGirlCard.lua`](games/StealAnAnimeGirlCard.lua) | grabbing packs (teleport or walking), placing and opening them, the binder, selling, upgrades, rewards, quests, grading, trails, crafting, girl cases, token rain |
 | Unscrew Every Screw | [`games/UnscrewEveryScrew.lua`](games/UnscrewEveryScrew.lua) | pulling, walking and selling, tools, buying upgrades, fighting waves and bosses |
+| Pet Simulator 99 | [`games/PetSimulator99.lua`](games/PetSimulator99.lua) | farming your best area (walking, no auto farm pass needed), orbs and lootbags, buying areas, rebirths, hatching your best egg with a share of your coins, equip best, potions, fruits, free gifts, rank rewards, login streak |
 
 Each hub also runs on its own:
 
