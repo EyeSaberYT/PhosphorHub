@@ -377,8 +377,18 @@ local function inventoryRoom()
 	return (attr("PacksCount") or 0) < (attr("InvPacksMax") or 125) - 1
 end
 
+-- packs only in daylight: at night the game drops its night walls and at dawn every pedestal resets, so
+-- nothing is grabbed from dusk until the morning's packs are out - and no grab starts in the last moments
+-- of the day either (one takes up to a second and would still be under way when night falls)
+local function isNightTime()
+	if workspace:GetAttribute("IsNight") == true then return true end
+	local endsAt = tonumber(workspace:GetAttribute("PhaseEndsAt"))
+	return endsAt ~= nil and endsAt - workspace:GetServerTimeNow() < 1.5
+end
+
 local function pickTarget()
 	if not inventoryRoom() then return nil end
+	if isNightTime() then return nil end
 	local runtime = workspace:FindFirstChild("PackRuntime")
 	if not runtime then return nil end
 	local root = rootPart()
@@ -1709,7 +1719,7 @@ local function infoStep()
 			if pk:GetAttribute("Ready") then ready += 1 end
 		end
 	end
-	UI.status.Text = "status: " .. activity
+	UI.status.Text = "status: " .. activity .. (isNightTime() and " · night: packs wait for the morning" or "")
 	UI.money.Text = ("money: $%s · +$%s/s · binder %s/%s"):format(short(money), short(attr("IncomePerSecond")), tostring(attr("BinderCount") or "?"), tostring(6 + (attr("BinderLevel") or 1)))
 	local loc = locationAt(speed)
 	local nextMin = Config.Boss and Config.Boss.MinSpeed and Config.Boss.MinSpeed[loc + 1]
