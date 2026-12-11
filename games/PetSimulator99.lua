@@ -89,7 +89,7 @@ do
 	local Client, Util, Types = Library.Client, Library:FindFirstChild("Util"), Library:FindFirstChild("Types")
 	for _, name in ipairs({"Save", "Network", "ZoneCmds", "MapCmds", "TeleportMapCmds", "RebirthCmds", "EggCmds", "HatchingCmds",
 		"PetCmds", "PotionCmds", "FruitCmds", "CurrencyCmds", "UpgradeCmds", "EnchantCmds", "LoginStreakCmds", "InstancingCmds",
-		"TradingPlazaCmds", "FFlags", "MasteryCmds"}) do
+		"TradingPlazaCmds", "FFlags", "MasteryCmds", "FlexibleFlagCmds", "RankCmds", "HoverboardCmds"}) do
 		M[name] = req(Client:FindFirstChild(name))
 	end
 	for _, name in ipairs({"ZonesUtil", "WorldsUtil", "RanksUtil"}) do
@@ -154,9 +154,12 @@ local S = {
 	zones = true, rebirth = true, -- progress
 	hatch = true, hatchShare = 50, equipBest = true, -- hatching: % of your coins + income eggs may use
 	potions = true, potionMaxTier = 10, fruits = true, rewards = true,
+	afkMode = true, afkAlways = false, -- no 3D + low fps while Roblox isn't the focused window (or always)
+	rankQuests = true,
+	magnet = true, -- keep a Magnet Flag up where the farming stands
 }
 local stats = {zones = 0, rebirths = 0, sweeps = 0, batches = 0, eggs = 0, equips = 0, potions = 0, fruits = 0,
-	gifts = 0, rankRewards = 0, streaks = 0}
+	gifts = 0, rankRewards = 0, streaks = 0, questItems = 0, magnets = 0}
 local info = {} -- what the loops found out, for the labels
 local activity = "starting"
 local reported = {}
@@ -267,9 +270,24 @@ end
 
 ---------------------------------------------------------------- moving (walking, and the game's own area teleport)
 
+-- on a hoverboard the board's physics moves you and walking does nothing: get off the way the game's own
+-- button does (unless the game holds you on it right now)
+local function getOffBoard()
+	if LocalPlayer:GetAttribute("UsingHoverboard") ~= true then return true end
+	local HB = M.HoverboardCmds
+	if not HB or V(HB.IsPreventUnequip) == true then return false end
+	G(HB.RequestUnequip)
+	local t0 = os.clock()
+	while os.clock() - t0 < 3 and LocalPlayer:GetAttribute("UsingHoverboard") == true do task.wait(0.1) end
+	E()
+	return LocalPlayer:GetAttribute("UsingHoverboard") ~= true
+end
+
 -- normal walking along a computed path; returns true on arrival (or when stopWhen() says so)
 local function walkTo(goal, arrive, timeout, stopWhen)
 	arrive = arrive or 3
+	if not getOffBoard() then return false end
+	if LocalPlayer:GetAttribute("UsingCannon") == true then return false end -- flying: wait for the landing
 	local hum, root = humanoid(), rootPart()
 	if not (hum and root) then return false end
 	local started = os.clock()
@@ -712,6 +730,205 @@ local function itemStep(d)
 	end
 end
 
+---------------------------------------------------------------- rank quests
+
+local GOAL = {} -- quest type number -> its name in the game's own list (BEST_COIN_JAR, USE_FLAG, ...)
+do
+	local Types = Library:FindFirstChild("Types")
+	local QT = req(Types and Types:FindFirstChild("Quests"))
+	local list = type(QT) == "table" and (QT.Goals or QT.GoalTypes or QT.Types) or nil
+	if type(list) == "table" then
+		for name, n in pairs(list) do
+			if type(n) == "number" then GOAL[n] = name end
+		end
+	end
+end
+
+local function inDottedBox() return V(M.MapCmds and M.MapCmds.IsInDottedBox) == true end
+local function invStack(d, cat, id)
+	for uid, it in pairs(((d.Inventory or {})[cat]) or {}) do
+		if it.id == id and (tonumber(it._am) or 1) > 0 then return uid, tonumber(it._am) or 1 end
+	end
+	return nil, 0
+end
+
+-- what each item's own Spawn button sends, after the same checks (in an area's play box, not in an instance)
+local SPAWN = {
+	coinJar = {{id = "Basic Coin Jar", remote = "CoinJar_Spawn", flag = "Item_CoinJar"},
+		{id = "Giant Coin Jar", remote = "CoinJar_Spawn", flag = "Item_GiantCoinJar"}},
+	comet = {{id = "Comet", remote = "Comet_Spawn"}},
+	pinata = {{id = "Mini Pinata", remote = "MiniPinata_Consume"}},
+	luckyBlock = {{id = "Mini Lucky Block", remote = "MiniLuckyBlock_Consume"}},
+}
+local QUEST_SPAWN = {
+	BEST_COIN_JAR = "coinJar", COIN_JAR = "coinJar", RANDOM_COIN_JAR = "coinJar",
+	BEST_COMET = "comet", COMET = "comet", RANDOM_COMET = "comet",
+	BEST_PINATA = "pinata", PINATA = "pinata", RANDOM_PINATA = "pinata",
+	BEST_LUCKYBLOCK = "luckyBlock", LUCKYBLOCK = "luckyBlock", RANDOM_LUCKYBLOCK = "luckyBlock",
+}
+-- quests the farming, hatching and claiming finish on their own
+local QUEST_PASSIVE = {
+	BREAKABLE = true, CURRENT_BREAKABLE = true, DIAMOND_BREAKABLE = true, CURRENCY = true, OBTAIN_CURRENCY = true,
+	COLLECT_POTION = true, COLLECT_ENCHANT = true, COLLECT_FRUIT = true, COLLECT_LOOTBAG = true, FREE_GIFT = true,
+	EGG = true, BEST_EGG = true, HATCH_RARE_PET = true, ZONE = true, GET_CRITICAL = true,
+	MINI_CHEST = true, BEST_MINI_CHEST = true, RANDOM_MINI_CHEST = true,
+	SUPERIOR_MINI_CHEST = true, BEST_SUPERIOR_MINI_CHEST = true, RANDOM_SUPERIOR_MINI_CHEST = true,
+}
+-- flags fine to use up for a quest (the hatching ones - rainbow, shiny - stay put)
+local COMMON_FLAGS = {"Coins Flag", "Diamonds Flag", "Hasty Flag", "Magnet Flag", "Strength Flag"}
+
+local function spawnItem(d, kind)
+	if M.InstancingCmds and V(M.InstancingCmds.IsInInstance) then return false, "not here" end
+	if not inDottedBox() then return false, "not in the area" end
+	for _, s in ipairs(SPAWN[kind] or {}) do
+		local uid = invStack(d, "Misc", s.id)
+		if uid and (not s.flag or flagOn(s.flag)) then
+			local ok, done, msg = invoke(s.remote, uid)
+			if ok and done then return true end
+			return false, tostring(msg or done or "refused")
+		end
+	end
+	return false, "none in your inventory"
+end
+
+local function useFlag(d)
+	local F = M.FlexibleFlagCmds
+	if not (F and flagOn("Item_Flags") and inDottedBox()) then return false, "not in the area" end
+	local best, bestN, bestUid
+	for _, id in ipairs(COMMON_FLAGS) do
+		local uid, n = invStack(d, "Misc", id)
+		if uid and n > (bestN or 0) and (tonumber(V(F.GetMaxPlaceAutomaticContext, id)) or 0) > 0 then
+			best, bestN, bestUid = id, n, uid
+		end
+	end
+	if not best then return false, "no flag fits here right now" end
+	local ok, done, msg = timed(10, F.Consume, best, bestUid, 1)
+	if ok and done then return true end
+	return false, tostring(msg or done or "refused")
+end
+
+local function drinkCheapPotion(d)
+	if not M.PotionCmds then return false, "no potions" end
+	local pick, pickTier
+	for uid, it in pairs((d.Inventory or {}).Potion or {}) do
+		local tier = tonumber(it.tn) or 1
+		if (not pickTier or tier < pickTier) and canDrink(tier) then pick, pickTier = uid, tier end
+	end
+	if not pick then return false, "no potions you can drink" end
+	G(M.PotionCmds.Consume, pick, 1)
+	return true
+end
+
+-- the next area is nearly paid: a flag or quest item placed now would be left behind in a moment
+local function aboutToMove()
+	local nz, price = info.nextZone, info.nextPrice
+	if not (S.zones and nz and price and price < math.huge) or info.zoneBlock then return false end
+	return zoneShare(nz.Currency) >= price * 0.85
+end
+
+local questWait = {} -- quest uid -> {progress, untilAt}: one item at a time, the next once it's broken
+local questNext = 0
+local function questStep(d)
+	if not S.rankQuests then info.quests = nil return end
+	if os.clock() < questNext then return end
+	questNext = os.clock() + 3
+	-- the 'best area' quests count in your best area's play box: where the farming stands
+	local inBest = farm.zone ~= nil and V(M.MapCmds and M.MapCmds.GetCurrentZone) == farm.zone and inDottedBox()
+	local lines, acted = {}, false
+	for _, g in pairs(d.Goals or {}) do
+		local name = GOAL[tonumber(g.Type)] or ("TYPE_" .. tostring(g.Type))
+		local need, have = tonumber(g.Amount) or 0, tonumber(g.Progress) or 0
+		if have < need then
+			local note
+			local kind = QUEST_SPAWN[name]
+			if kind then
+				local w = questWait[g.UID]
+				if w and have > w.progress then w = nil questWait[g.UID] = nil end -- that one broke
+				if not inBest then
+					note = "waits for your best area"
+				elseif aboutToMove() then
+					note = "waits: the next area is nearly paid"
+				elseif w and os.clock() < w.untilAt then
+					note = "your pets are on it"
+				elseif acted then
+					note = "next"
+				else
+					local done, why = spawnItem(d, kind)
+					acted = true
+					if done then
+						stats.questItems += 1
+						questWait[g.UID] = {progress = have, untilAt = os.clock() + 45}
+						note = "spawned one"
+					else
+						note = why
+					end
+				end
+			elseif name == "USE_FLAG" then
+				if acted then note = "next" else
+					local done, why = useFlag(d)
+					acted = true
+					note = done and "used one" or why
+					if done then stats.questItems += 1 end
+				end
+			elseif name == "USE_POTION" then
+				if acted then note = "next" else
+					local done, why = drinkCheapPotion(d)
+					acted = true
+					note = done and "drank one" or why
+					if done then stats.potions += 1 end
+				end
+			elseif name == "USE_FRUIT" and S.fruits then
+				note = "the fruit queue does it"
+			elseif QUEST_PASSIVE[name] then
+				note = "happens on its own"
+			else
+				note = "not automated yet"
+			end
+			table.insert(lines, ("%s %s/%s · %s"):format(name:lower():gsub("_", " "), short(have), short(need), tostring(note)))
+		end
+	end
+	info.quests = lines
+end
+
+---------------------------------------------------------------- magnet flags: orbs without walking
+
+-- the game's orb code pulls every orb within 150 studs of a Magnet Flag into the flag and counts it as
+-- collected, so one flag in the middle of the area collects the whole area. 5 minutes each; one at a time
+-- (a flag stays in its area, so stacking them would waste the rest once a new area gets bought)
+local MAGNET = "Magnet Flag"
+local lastMagnet = 0
+local function magnetLeft(pos)
+	local F = M.FlexibleFlagCmds
+	if not (F and F.SpatialQuery) then return 0 end
+	local f = V(F.SpatialQuery, pos)
+	if type(f) ~= "table" then return 0 end
+	if f.FlagId ~= MAGNET then return -1 end -- another kind of flag holds this area
+	return (tonumber(f.EndTime) or 0) - workspace:GetServerTimeNow()
+end
+-- true while a magnet covers the farm spot (placing the next one in its last seconds)
+local function keepMagnet(d)
+	if not (S.magnet and farm.spot and M.FlexibleFlagCmds) then return false end
+	local left = magnetLeft(farm.spot)
+	info.magnetLeft = left
+	if left > 15 then return true end
+	if left < 0 then return false end
+	if os.clock() - lastMagnet < 8 or aboutToMove() then return left > 0 end
+	local uid, n = invStack(d, "Misc", MAGNET)
+	info.magnets = n
+	if not uid then return left > 0 end
+	-- what the flag's own Place button checks first
+	if not (flagOn("Item_Flags") and inDottedBox()) then return left > 0 end
+	if (tonumber(V(M.FlexibleFlagCmds.GetMaxPlaceAutomaticContext, MAGNET)) or 0) <= 0 then return left > 0 end
+	lastMagnet = os.clock()
+	local ok, done = timed(10, M.FlexibleFlagCmds.Consume, MAGNET, uid, 1)
+	if ok and done then
+		stats.magnets += 1
+		info.magnets = n - 1
+		return true
+	end
+	return left > 0
+end
+
 ---------------------------------------------------------------- income (what the hatch budget grows by)
 
 local income = {last = nil, currency = nil, rate = 0}
@@ -777,17 +994,20 @@ local function brainStep()
 		farm.at = 0 -- choose the area box again once it's loaded
 		return
 	end
-	if S.collect and os.clock() - lastSweep > 4 then
-		lastSweep = os.clock()
-		local range, super = pickupRange()
-		if not super and #strayOrbs(farm.part, range) > 0 then sweep(range) end
-	end
 	root = rootPart()
 	if root and flat(farm.spot - root.Position).Magnitude > 10 then
 		activity = "walking to " .. z._id
 		walkTo(farm.spot, 5, 40, moved)
-	else
-		activity = "farming " .. z._id
+		return
+	end
+	activity = "farming " .. z._id
+	if os.clock() - lastSweep > 4 then
+		lastSweep = os.clock()
+		-- orbs: a Magnet Flag collects the whole area by itself; walking over is the fallback (no flags
+		-- left, or another kind of flag holds the area)
+		local magnetUp = keepMagnet(d)
+		local range, super = pickupRange()
+		if S.collect and not magnetUp and not super and #strayOrbs(farm.part, range) > 0 then sweep(range) end
 	end
 end
 
@@ -800,6 +1020,7 @@ local function choresStep()
 	rebirthStep(d)
 	rewardStep(d)
 	itemStep(d)
+	questStep(d)
 	equipBest(false)
 end
 
@@ -823,7 +1044,8 @@ do
 	local Farm = Window:Tab("farm")
 	Farm:Section("farming")
 	H.bestArea = Farm:Toggle({Name = "best_area", Desc = "stands in your best area (your pets farm it)", Default = true, Callback = function(on) S.bestArea = on end})
-	H.collect = Farm:Toggle({Name = "collect_orbs", Desc = "walks to orbs + lootbags out of reach", Default = true, Callback = function(on) S.collect = on end})
+	H.magnet = Farm:Toggle({Name = "magnet_flags", Desc = "keeps a Magnet Flag up: it collects every orb", Default = true, Callback = function(on) S.magnet = on end})
+	H.collect = Farm:Toggle({Name = "collect_orbs", Desc = "walks to orbs out of reach (when no magnet is up)", Default = true, Callback = function(on) S.collect = on end})
 	Farm:Section("progress")
 	H.zones = Farm:Toggle({Name = "buy_areas", Desc = "buys the next area with its share of your coins", Default = true, Callback = function(on) S.zones = on end})
 	H.rebirth = Farm:Toggle({Name = "auto_rebirth", Desc = "rebirths when the game offers one", Default = true, Callback = function(on) S.rebirth = on end})
@@ -831,6 +1053,7 @@ do
 	UI.status = Farm:Label("status: -")
 	UI.coins = Farm:Label("coins: -")
 	UI.area = Farm:Label("area: -")
+	UI.orbs = Farm:Label("orbs: -")
 	UI.session = Farm:Label("session: -")
 end
 
@@ -847,6 +1070,46 @@ do
 	Hatch:Section("live")
 	UI.egg = Hatch:Label("egg: -")
 	UI.hatch = Hatch:Label("hatched: -")
+end
+
+-- afk mode: while you're tabbed out (or always), no 3D rendering and 15 fps, so Roblox barely uses your PC;
+-- back in the window, both come back as they were (your own fps cap included)
+local afk = {applied = false, cap = nil}
+local function robloxFocused()
+	for _, f in ipairs({isrbxactive, iswindowactive}) do
+		if type(f) == "function" then
+			local ok, v = pcall(f)
+			if ok and type(v) == "boolean" then return v end
+		end
+	end
+	return true -- can't tell: treat it as focused
+end
+local function applyAfk()
+	local want = alive and S.afkMode and (S.afkAlways or not robloxFocused()) or false
+	if want == afk.applied then return end
+	afk.applied = want
+	pcall(function() RunService:Set3dRenderingEnabled(not want) end)
+	if type(setfpscap) == "function" then
+		if want then
+			afk.cap = afk.cap or (type(getfpscap) == "function" and tonumber(getfpscap())) or 60
+			pcall(setfpscap, 15)
+		elseif afk.cap then
+			pcall(setfpscap, afk.cap)
+			afk.cap = nil
+		end
+	end
+end
+
+do
+	local Quests = Window:Tab("quests")
+	Quests:Section("rank quests")
+	H.rankQuests = Quests:Toggle({Name = "rank_quests", Desc = "spawns coin jars, comets... + uses flags, potions for them", Default = true,
+		Callback = function(on) S.rankQuests = on end})
+	UI.rank = Quests:Label("rank: -")
+	UI.quest = {}
+	for i = 1, 5 do UI.quest[i] = Quests:Label("") end
+	Quests:Section("slots (the next ones come with rank-ups)")
+	UI.slots = Quests:Label("slots: -")
 end
 
 local afkConn
@@ -870,6 +1133,10 @@ do
 	H.rewards = Items:Toggle({Name = "claim_rewards", Desc = "free gifts, rank rewards, login streak", Default = true, Callback = function(on) S.rewards = on end})
 	Items:Section("afk")
 	H.afk = Items:Toggle({Name = "anti_afk", Desc = "no idle kick", Default = true, Callback = setAntiAfk})
+	H.afkMode = Items:Toggle({Name = "afk_mode", Desc = "no 3D + 15 fps while you're tabbed out", Default = true,
+		Callback = function(on) S.afkMode = on applyAfk() end})
+	H.afkAlways = Items:Toggle({Name = "afk_always", Desc = "...also while you're in the window (blank screen)", Default = false,
+		Callback = function(on) S.afkAlways = on applyAfk() end})
 	Items:Section("live")
 	UI.items = Items:Label("items: -")
 end
@@ -884,10 +1151,12 @@ function H.debug()
 		next = info.nextZone and info.nextZone._id, nextPrice = info.nextPrice, zoneBlock = info.zoneBlock,
 		egg = info.egg and info.egg._id, batchCost = info.batchCost, hatchBlock = info.hatchBlock,
 		range = range, super = super, stray = farm.part and #strayOrbs(farm.part, range) or -1,
+		magnetLeft = info.magnetLeft, magnets = info.magnets, quests = info.quests, afk = afk.applied,
 	}
 end
 
 local function infoStep()
+	applyAfk()
 	local cur = info.currency
 	local c = info.coins or 0
 	UI.status.Text = "status: " .. activity
@@ -896,13 +1165,37 @@ local function infoStep()
 	local z = farm.zone and M.Directory.Zones[farm.zone]
 	UI.area.Text = ("area: %s%s · next: %s"):format(z and (z.ZoneNumber .. " ") or "", tostring(farm.zone or "-"),
 		nz and ("%s for %s%s"):format(nz._id, short(info.nextPrice), info.zoneBlock and (" (" .. info.zoneBlock .. ")") or "") or "none in this world")
-	UI.session.Text = ("session: %d areas · %d rebirths · %d orb runs · %d gifts · %d rank rewards"):format(
-		stats.zones, stats.rebirths, stats.sweeps, stats.gifts, stats.rankRewards)
+	local ml = info.magnetLeft
+	UI.orbs.Text = ("orbs: %s · %d magnets placed%s · %d walks"):format(
+		not S.magnet and "magnet_flags off"
+			or (ml and ml > 0) and ("magnet up, %d:%02d left"):format(math.floor(ml / 60), math.floor(ml % 60))
+			or (ml and ml < 0) and "another flag holds this area"
+			or (info.magnets == 0) and "no Magnet Flags left"
+			or "no magnet up yet",
+		stats.magnets, info.magnets and (" (" .. info.magnets .. " left)") or "", stats.sweeps)
+	UI.session.Text = ("session: %d areas · %d rebirths · %d gifts · %d rank rewards"):format(
+		stats.zones, stats.rebirths, stats.gifts, stats.rankRewards)
 	local egg = info.egg
 	UI.egg.Text = egg and ("egg: %s · %s a hatch · budget %s%s"):format(tostring(egg.name or egg._id), short(info.batchCost),
 		short(hatchBudget), info.hatchBlock and (" (" .. info.hatchBlock .. ")") or "") or "egg: none in this world"
 	UI.hatch.Text = ("hatched: %d eggs in %d hatches · equip best x%d"):format(stats.eggs, stats.batches, stats.equips)
 	UI.items.Text = ("items: %d potions · %d fruits used · %d login streaks"):format(stats.potions, stats.fruits, stats.streaks)
+	local d = save()
+	if d then
+		local need
+		local rankId = M.RanksUtil and V(M.RanksUtil.RankIDFromNumber, d.Rank)
+		if rankId then need = tonumber(V(M.RanksUtil.GetTotalStarsRequired, rankId)) end
+		UI.rank.Text = ("rank: %s · %s%s stars · %d quest items used"):format(tostring(d.Rank), tostring(d.RankStars),
+			need and ("/" .. need) or "", stats.questItems)
+		local maxPet = M.RankCmds and tonumber(V(M.RankCmds.GetMaxPurchasableEquipSlots))
+		local maxEgg = M.RankCmds and tonumber(V(M.RankCmds.GetMaxPurchasableEggSlots))
+		UI.slots.Text = ("slots: pets %s/%s · eggs %s/%s bought (of what your rank allows)"):format(tostring(d.PetSlotsPurchased),
+			tostring(maxPet or "?"), tostring(d.EggSlotsPurchased), tostring(maxEgg or "?"))
+	end
+	local q = info.quests or {}
+	for i = 1, #UI.quest do
+		UI.quest[i].Text = q[i] and ("  " .. q[i]) or (i == 1 and (S.rankQuests and "  (reading your quests)" or "  rank_quests is off") or "")
+	end
 	Window:SetStatus(("%s %s · %s"):format(short(c), tostring(cur or ""), tostring(farm.zone or "-")))
 end
 
@@ -945,6 +1238,8 @@ end))
 Window:OnUnload(function()
 	alive = false
 	setAntiAfk(false)
+	applyAfk() -- rendering and your fps cap back
+
 	if V(M.HatchingCmds.IsHatching) then G(M.HatchingCmds.StopHatching) end
 	local hum, root = humanoid(), rootPart()
 	if hum and root then hum:MoveTo(root.Position) end
