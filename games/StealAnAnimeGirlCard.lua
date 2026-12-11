@@ -869,9 +869,12 @@ local function gradeMult(g)
 	if type(m) == "table" then m = m.Income or m.Mult end
 	return tonumber(m) or 1
 end
-local function cardIncome(c)
+-- what a card earns on its own (base income x variation), leaving its grade out: the grading order uses
+-- this, so the best card goes first whatever grade it has rolled so far, and the order doesn't change
+-- between rolls (which would leave a card half-graded on a bad roll while the bot moved to another one)
+local function cardValue(c)
 	local def = Cards.ById and Cards.ById[c.Id]
-	return (def and tonumber(def.Income) or 0) * variationMult(c.Variation) * gradeMult(c.Grade)
+	return (def and tonumber(def.Income) or 0) * variationMult(c.Variation)
 end
 
 -- grading: a roll REPLACES the grade (it can go down), S is 0.3% a roll and guaranteed after 250.
@@ -904,10 +907,14 @@ local function gradePlan()
 	local list = {}
 	for uid, c in pairs(d.Cards or {}) do
 		if type(c) == "table" and (tonumber(c.Slot) or 0) > 0 and (GRADE_RANK[c.Grade or ""] or 0) < gradeTarget then
-			table.insert(list, {uid = tostring(uid), card = c, income = cardIncome(c)})
+			table.insert(list, {uid = tostring(uid), card = c, value = cardValue(c)})
 		end
 	end
-	table.sort(list, function(a, b) return a.income > b.income end)
+	-- best card first by its own value (grade left out); equal values keep a fixed order so it sticks with one
+	table.sort(list, function(a, b)
+		if a.value ~= b.value then return a.value > b.value end
+		return a.uid < b.uid
+	end)
 	for _, e in ipairs(list) do
 		if gradeWithMoney then
 			local ok, price = G(GradeInfo.Price, e.card)
