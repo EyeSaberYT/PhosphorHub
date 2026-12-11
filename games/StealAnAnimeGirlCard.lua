@@ -1308,22 +1308,24 @@ local function doSteal(t)
 		if attackerId == myId and targetId == victim.UserId then hit = true end
 	end)
 	local started, lastSwing, lastPos = os.clock(), 0, nil
+	local firstSwingAt = os.clock() + 0.15 -- the server has to see us next to them before the first swing lands
 	while alive and autoSteal and os.clock() - started < 4 do
 		if not victim.Parent or victim:GetAttribute("Carrying") ~= true then break end -- dropped it (or delivered)
 		local vroot = victim.Character and victim.Character:FindFirstChild("HumanoidRootPart")
 		local root = rootPart()
 		if not (vroot and root) or inSpawn(vroot.Position) then break end -- safe in spawn now
 		lastPos = vroot.Position
-		-- the server has them a bit further along their run than we see them: stand there, in their path,
-		-- facing them, and swing as often as the cooldown lets us
+		-- right on them (a stud behind, so we're not inside their body), facing the way they run: within
+		-- 3.5 studs any swing counts, and when the server has them a bit further along their run, they're
+		-- right in front of us, inside the hit cone
 		local v = vroot.AssemblyLinearVelocity
 		local flatV = Vector3.new(v.X, 0, v.Z)
-		local ahead = vroot.Position + flatV * 0.2
 		local dir = flatV.Magnitude > 2 and flatV.Unit or Vector3.new(vroot.CFrame.LookVector.X, 0, vroot.CFrame.LookVector.Z).Unit
-		local spot = ahead + dir * 2
+		local spot = vroot.Position - dir * 1
 		root.AssemblyLinearVelocity = Vector3.zero
-		root.CFrame = CFrame.lookAt(spot, Vector3.new(ahead.X, spot.Y, ahead.Z))
-		if os.clock() - lastSwing >= 0.85 and attr("Carrying") ~= true and attr("Down") ~= true and attr("Stunned") ~= true then
+		root.CFrame = CFrame.lookAt(spot, spot + dir)
+		if os.clock() >= firstSwingAt and os.clock() - lastSwing >= 0.85
+			and attr("Carrying") ~= true and attr("Down") ~= true and attr("Stunned") ~= true then
 			lastSwing = os.clock()
 			if weapon.Parent ~= character() then hum:EquipTool(weapon) end
 			fire("Swing")
