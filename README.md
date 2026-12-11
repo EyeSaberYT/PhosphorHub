@@ -9,8 +9,10 @@ picks the right hub for the game you're in.
 loadstring(game:HttpGet("https://raw.githubusercontent.com/EyeSaberYT/PhosphorHub/main/loader.lua"))()
 ```
 
-The loader follows you through teleports. Every hub has a settings tab with 5 config slots, auto-save and
-`auto_reload` (the hub comes back by itself after a teleport). Right Shift hides the window.
+The loader follows you through teleports. Every hub has a settings tab with 5 config slots, auto-save,
+`auto_reload` (the hub comes back by itself after a teleport) and server tools: `rejoin`, `server_hop` (the
+emptiest server you haven't been in for 30 minutes) and `auto_rejoin` (after a kick or disconnect). Right Shift hides
+the window.
 
 ## Games
 
