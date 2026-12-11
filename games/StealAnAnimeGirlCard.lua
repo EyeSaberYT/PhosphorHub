@@ -1738,8 +1738,12 @@ local function infoStep()
 	Window:SetStatus(("$%s · +$%s/s · %s spd · %d on plot"):format(short(money), short(attr("IncomePerSecond")), short(speed), onPlot))
 end
 
--- brain: one thing at a time (grab, sell, upgrade, treadmill); chores: remote calls that need no moving
+-- brain: one thing at a time (grab, sell, upgrade, treadmill); chores: remote calls that need no moving.
+-- Both wait a moment first: the library applies your saved settings right after the window is built, and
+-- acting before that means acting on the defaults (min_rarity 1 = grab anything, default keep/sell rules)
+local SETTINGS_SETTLE = 0.5
 task.spawn(function()
+	task.wait(SETTINGS_SETTLE)
 	while alive do
 		E()
 		local ok, err = pcall(brainStep)
@@ -1748,6 +1752,7 @@ task.spawn(function()
 	end
 end)
 task.spawn(function()
+	task.wait(SETTINGS_SETTLE)
 	while alive do
 		E()
 		local ok, err = pcall(choresStep)
