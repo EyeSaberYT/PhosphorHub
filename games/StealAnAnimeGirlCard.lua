@@ -708,6 +708,7 @@ end
 ---------------------------------------------------------------- selling
 
 local lastSell = 0
+local topCards -- your best cards by their own value (filled in further down, with the grading code)
 local function favoriteUids(d)
 	local set = {}
 	if type(d.FavoriteCard) == "string" and d.FavoriteCard ~= "" then set[d.FavoriteCard] = true end
@@ -729,8 +730,9 @@ local function sellLists()
 		local favs = favoriteUids(d)
 		local keep = autoCraft and craftNeeds() or {} -- copies the recipes still want stay
 		local kept = {}
+		local best = topCards and topCards().set or {} -- cards good enough for the binder once graded stay too
 		for uid, c in pairs(d.Cards or {}) do
-			if type(c) == "table" and (tonumber(c.Slot) or 0) == 0 and not c.Locked and not favs[uid] then
+			if type(c) == "table" and (tonumber(c.Slot) or 0) == 0 and not c.Locked and not favs[uid] and not best[tostring(uid)] then
 				local unclaimed = d.Index and d.Index[c.Id] and not (d.IndexClaimed and d.IndexClaimed[c.Id])
 				if (kept[c.Id] or 0) < (keep[c.Id] or 0) then
 					kept[c.Id] = (kept[c.Id] or 0) + 1
@@ -870,12 +872,39 @@ local function gradeMult(g)
 	if type(m) == "table" then m = m.Income or m.Mult end
 	return tonumber(m) or 1
 end
--- what a card earns on its own (base income x variation), leaving its grade out: the grading order uses
--- this, so the best card goes first whatever grade it has rolled so far, and the order doesn't change
--- between rolls (which would leave a card half-graded on a bad roll while the bot moved to another one)
+-- what a card earns on its own, leaving its grade out (the game's own CardIncome with no grade): the
+-- grading order uses this, so the best card goes first whatever grade it has rolled so far, and the order
+-- doesn't change between rolls (which would leave a card half-graded on a bad roll while the bot moved on)
 local function cardValue(c)
+	local ok, v = G(Cards.CardIncome, c.Id, c.Variation, "")
+	if ok and tonumber(v) then return tonumber(v) end
 	local def = Cards.ById and Cards.ById[c.Id]
 	return (def and tonumber(def.Income) or 0) * variationMult(c.Variation)
+end
+
+-- the cards that belong in the binder once graded: your best ones by their own value, as many as the
+-- binder has slots - wherever they are now (a strong ungraded card in the inventory loses to a weaker
+-- graded one in the binder until it gets its grade too). Grading works through these; selling skips them.
+local topCache, topCacheAt = nil, 0
+topCards = function() -- declared up by the selling code, which needs it too
+	if topCache and os.clock() - topCacheAt < 10 then return topCache end
+	local list = {}
+	for uid, c in pairs(state().Cards or {}) do
+		if type(c) == "table" then table.insert(list, {uid = tostring(uid), card = c, value = cardValue(c)}) end
+	end
+	-- best first; equal values keep a fixed order so grading sticks with one card
+	table.sort(list, function(a, b)
+		if a.value ~= b.value then return a.value > b.value end
+		return a.uid < b.uid
+	end)
+	local slots = 6 + (tonumber(attr("BinderLevel")) or 1)
+	local top, set = {}, {}
+	for i = 1, math.min(slots, #list) do
+		table.insert(top, list[i])
+		set[list[i].uid] = true
+	end
+	topCache, topCacheAt = {list = top, set = set}, os.clock()
+	return topCache
 end
 
 -- grading: a roll REPLACES the grade (it can go down), S is 0.3% a roll and guaranteed after 250.
@@ -904,18 +933,16 @@ local function gradePlan()
 	local okU, unlocked = G(GradeInfo.IsUnlocked, LocalPlayer)
 	if okU and unlocked == false then gradingActive = false return nil end
 	local tokens = tonumber(attr("GradeTokens")) or 0
-	local d = state()
+	-- the cards that belong in the binder (best own value first, binder or inventory) still below the target;
+	-- their grades come fresh from your data (the ranking is cached, grades change with every roll)
+	local cards = state().Cards or {}
 	local list = {}
-	for uid, c in pairs(d.Cards or {}) do
-		if type(c) == "table" and (tonumber(c.Slot) or 0) > 0 and (GRADE_RANK[c.Grade or ""] or 0) < gradeTarget then
-			table.insert(list, {uid = tostring(uid), card = c, value = cardValue(c)})
+	for _, e in ipairs(topCards().list) do
+		local c = cards[e.uid]
+		if type(c) == "table" and (GRADE_RANK[c.Grade or ""] or 0) < gradeTarget then
+			table.insert(list, {uid = e.uid, card = c, value = e.value})
 		end
 	end
-	-- best card first by its own value (grade left out); equal values keep a fixed order so it sticks with one
-	table.sort(list, function(a, b)
-		if a.value ~= b.value then return a.value > b.value end
-		return a.uid < b.uid
-	end)
 	for _, e in ipairs(list) do
 		if gradeWithMoney then
 			local ok, price = G(GradeInfo.Price, e.card)
@@ -955,6 +982,8 @@ local function doGrading(target, useToken)
 			if (GRADE_RANK[grade or ""] or 0) >= gradeTarget then
 				Window:Notify(("graded %s to %s"):format(tostring(target.card.Id), tostring(grade)), "ok", 4)
 				lastGradeCheck = 0 -- the next card right away, still here
+				binderDirty = true -- it may beat a binder card now: refill the binder
+				topCacheAt = 0
 				return true
 			end
 		elseif reason == "far" then
@@ -970,7 +999,7 @@ local function doGrading(target, useToken)
 		task.wait(0.75)
 		E()
 		local c = (state().Cards or {})[target.uid]
-		if not c or (tonumber(c.Slot) or 0) == 0 then lastGradeCheck = 0 return true end -- it left the binder: pick another
+		if not c then lastGradeCheck = 0 topCacheAt = 0 return true end -- it's gone (sold or crafted): pick another
 		target.card = c
 		if useToken and (tonumber(attr("GradeTokens")) or 0) <= 0 then
 			if not gradeWithMoney then gradingActive = false return false end
@@ -1034,9 +1063,10 @@ local function craftPlan()
 	lastCraftCheck = os.clock()
 	local d = state()
 	local favs = favoriteUids(d)
+	local best = topCards().set -- cards that belong in the binder are never crafted away
 	local free = {}
 	for uid, c in pairs(d.Cards or {}) do
-		if type(c) == "table" and (tonumber(c.Slot) or 0) == 0 and not c.Locked and not favs[uid] then
+		if type(c) == "table" and (tonumber(c.Slot) or 0) == 0 and not c.Locked and not favs[uid] and not best[tostring(uid)] then
 			free[c.Id] = free[c.Id] or {}
 			table.insert(free[c.Id], {uid = tostring(uid), v = variationMult(c.Variation)})
 		end
