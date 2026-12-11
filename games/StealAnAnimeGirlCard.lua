@@ -1125,15 +1125,49 @@ local function doGirls()
 	end
 end
 
--- token rain: stand next to each coin and the game picks it up itself (within 7 studs)
+-- token rain: stand next to each coin and the game picks it up itself (within 7 studs) - but only once
+-- it has landed: the game's own script keeps every coin's state (wait -> fall -> ground -> pending) and
+-- only picks up "ground" coins, so going for a falling one is a wasted trip
 local coinSkip = setmetatable({}, {__mode = "k"})
+local coinTable, coinTableTried = nil, -math.huge -- TokenRainClient's own list: id -> {state, part, pos, ...}
+local function gameCoinTable()
+	if coinTable then return coinTable end
+	if os.clock() - coinTableTried < 30 then return nil end -- scanning memory is work: not every tick
+	coinTableTried = os.clock()
+	for _, f in ipairs(getgc(false)) do
+		if type(f) == "function" and islclosure(f) and debug.info(f, "n") == "add"
+			and (debug.info(f, "s") or ""):find("TokenRainClient") then
+			local ok, t = pcall(debug.getupvalue, f, 1)
+			if ok and type(t) == "table" then coinTable = t break end
+		end
+	end
+	E()
+	return coinTable
+end
+
+local coinRay = RaycastParams.new()
+coinRay.FilterType = Enum.RaycastFilterType.Exclude
 local function coinParts()
-	local folder = workspace:FindFirstChild("TokenRainCoins")
-	if not folder then return {} end
 	local list, now = {}, os.clock()
-	for _, c in ipairs(folder:GetChildren()) do
-		local part = c:IsA("BasePart") and c or c:FindFirstChildWhichIsA("BasePart", true)
-		if part and part.Transparency < 1 and (coinSkip[part] or 0) < now then table.insert(list, part) end
+	local t = gameCoinTable()
+	if t then
+		for _, rec in pairs(t) do
+			local part = type(rec) == "table" and rec.part
+			if rec.state == "ground" and part and part.Parent and (coinSkip[part] or 0) < now then table.insert(list, part) end
+		end
+		return list
+	end
+	-- the game changed and its list is gone: a visible coin within 4 studs of the floor counts as landed
+	local folder = workspace:FindFirstChild("TokenRainCoins")
+	if not folder then return list end
+	local c = character()
+	coinRay.FilterDescendantsInstances = {folder, c}
+	for _, m in ipairs(folder:GetChildren()) do
+		local part = m:IsA("BasePart") and m or m:FindFirstChildWhichIsA("BasePart", true)
+		if part and part.Transparency < 1 and (coinSkip[part] or 0) < now then
+			local hit = workspace:Raycast(part.Position, Vector3.new(0, -6, 0), coinRay)
+			if hit and part.Position.Y - hit.Position.Y <= 4 then table.insert(list, part) end
+		end
 	end
 	return list
 end
