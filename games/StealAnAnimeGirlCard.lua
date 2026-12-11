@@ -1,0 +1,1465 @@
+--!nocheck
+-- Steal an Anime Girl Card - auto farm hub on the phosphor UI.
+-- Grabs packs (teleport or walk), carries them into spawn, places them on your plot, opens them when
+-- they're ready, keeps the best cards in the binder, sells the rest, claims rewards, buys upgrades and
+-- trains speed on the treadmill in between. Everything goes through the game's own remotes and prompts.
+
+-- Phosphor UI: whichever is newer, the GitHub copy or the one in the workspace (needs 1.1+ for configs)
+local PHOSPHOR_URL = "https://raw.githubusercontent.com/EyeSaberYT/Phosphor/refs/heads/main/Phosphor.lua"
+local function loadPhosphor()
+	local best, bestVersion
+	local function consider(getSource)
+		local ok, lib = pcall(function() return loadstring(getSource())() end)
+		if ok and type(lib) == "table" then
+			local v = tonumber(lib.Version) or 0
+			if not bestVersion or v > bestVersion then best, bestVersion = lib, v end
+		end
+	end
+	consider(function() return game:HttpGet(PHOSPHOR_URL) end)
+	if type(isfile) == "function" and isfile("phosphor/ui.lua") then
+		consider(function() return readfile("phosphor/ui.lua") end)
+	end
+	assert(best, "[card hub] couldn't load the Phosphor UI")
+	return best
+end
+local Phosphor = loadPhosphor()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+local VirtualUser = game:GetService("VirtualUser")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+local myId = LocalPlayer.UserId
+local myIdText = tostring(myId)
+
+-- game code we call can hand this thread back with lower permissions; put them back
+local function E() if setthreadidentity then pcall(setthreadidentity, 8) end end
+E()
+
+local Window -- the phosphor window (made further down, used by the loops)
+
+---------------------------------------------------------------- the game's modules + remotes
+
+local Shared = ReplicatedStorage:WaitForChild("Shared", 10)
+assert(Shared, "[card hub] this isn't Steal an Anime Girl Card (no Shared modules)")
+local function req(name)
+	local m = Shared:FindFirstChild(name)
+	if not m then return nil end
+	local ok, res = pcall(require, m)
+	E()
+	return ok and res or nil
+end
+local StateClient = req("StateClient")
+local Config = req("Config")
+local Cards = req("Cards")
+local PackPlacement = req("PackPlacement")
+local SellPrices = req("SellPrices")
+local WorldLayout = req("WorldLayout")
+local BossConfig = req("BossConfig")
+assert(StateClient and Config and Cards and PackPlacement, "[card hub] game modules not found - the game changed?")
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
+-- the extras (each one optional: a missing module just switches that feature off)
+local QuestInfo = req("QuestInfo")
+local GradeInfo = req("GradeInfo")
+local CraftRecipes = req("CraftRecipes")
+local BossPassInfo = req("BossPassInfo")
+local TrailsInfo = req("Trails")
+local GirlCaseInfo = req("GirlCaseInfo")
+
+-- call a game helper the way game scripts do: some of them require modules lazily, which fails at
+-- the executor's identity ("Cannot require a non-RobloxScript module from a RobloxScript")
+local function G(f, ...)
+	if type(f) ~= "function" then return false end
+	if setthreadidentity then pcall(setthreadidentity, 2) end
+	local res = table.pack(pcall(f, ...))
+	E()
+	return table.unpack(res, 1, res.n)
+end
+
+-- a server call that can't hang the loops: gives up after 10 s (the call keeps going on its own)
+local function invoke(name, ...)
+	local r = Remotes and Remotes:FindFirstChild(name)
+	if not r then return false, "noremote" end
+	local args = table.pack(...)
+	local done, res = false, nil
+	task.spawn(function()
+		res = table.pack(pcall(r.InvokeServer, r, table.unpack(args, 1, args.n)))
+		done = true
+	end)
+	local started = os.clock()
+	while not done and os.clock() - started < 10 do task.wait(0.03) end
+	E()
+	if not done then return false, "timeout" end
+	if not res[1] then return false, tostring(res[2]) end
+	return table.unpack(res, 2, res.n)
+end
+local function fire(name, ...)
+	local r = Remotes and Remotes:FindFirstChild(name)
+	if r then pcall(r.FireServer, r, ...) end
+	E()
+end
+
+local function attr(name) return LocalPlayer:GetAttribute(name) end
+local function state()
+	local ok, d = pcall(StateClient.Get)
+	E()
+	return ok and type(d) == "table" and d or {}
+end
+
+local function character() return LocalPlayer.Character end
+local function rootPart() local c = character() return c and c:FindFirstChild("HumanoidRootPart") end
+local function humanoid() local c = character() return c and c:FindFirstChildOfClass("Humanoid") end
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+
+local function rarityOrder(r)
+	local info = r and Cards.Rarities and Cards.Rarities[r]
+	return info and info.Order or 0
+end
+local RARITY_NAMES = {}
+for name, info in pairs(Cards.Rarities or {}) do
+	if type(info) == "table" and info.Order then RARITY_NAMES[info.Order] = (info.Name or name):lower() end
+end
+local function rarityName(order) return RARITY_NAMES[order] or tostring(order) end
+
+local function short(n)
+	n = tonumber(n) or 0
+	local units = {{1e15, "Qa"}, {1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e3, "K"}}
+	for _, u in ipairs(units) do
+		if math.abs(n) >= u[1] then return (("%.2f%s"):format(n / u[1], u[2]):gsub("%.?0+([A-Za-z]+)$", "%1")) end
+	end
+	return tostring(math.floor(n))
+end
+
+---------------------------------------------------------------- your plot
+
+local function plotIndex() return attr("PlotIndex") end
+local function myPlot()
+	local i = plotIndex()
+	local plots = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Plots")
+	return i and plots and plots:FindFirstChild("Plot" .. i)
+end
+local function myPlotRuntime()
+	local i = plotIndex()
+	local rt = workspace:FindFirstChild("PlotRuntime")
+	return i and rt and rt:FindFirstChild("Plot" .. i)
+end
+local function plotPacksFolder()
+	local rt = myPlotRuntime()
+	return rt and rt:FindFirstChild("Packs")
+end
+-- placing and opening only work while you're at your plot (the server answers 'far' otherwise)
+local function nearPlot()
+	local plot, root = myPlot(), rootPart()
+	local origin = plot and plot:FindFirstChild("Origin")
+	return origin and root and flat(origin.Position - root.Position).Magnitude <= 110
+end
+local function standPoint()
+	local plot = myPlot()
+	local tm = plot and plot:FindFirstChild("Treadmill")
+	local sp = tm and tm:FindFirstChild("StandPoint")
+	return sp and sp.Position
+end
+local function sellPoint()
+	local ok, p = pcall(function() return workspace.Map.Spawn.Stands.SellShop.PromptPoint.Position end)
+	return ok and p or nil
+end
+
+---------------------------------------------------------------- settings (the UI below keeps these in sync)
+
+local alive = true
+local autoGrab, teleportMode, grabPersonal, grabShared = true, true, true, true
+local minRarity = 1
+local autoPlace, autoOpen, autoBinder = true, true, true
+local sellCards, keepCardsFrom = true, 8
+local sellPacks, keepPacks, sellPacksBelow = true, 30, 1
+local upgradeBinder, upgradeTreadmill = true, true
+local autoRewards, autoTreadmill = true, true
+local bossMargin = 3 -- walk mode: my walk speed must beat the boss by this many percent
+-- extras
+local autoQuests, autoBossPass, autoWelcome = true, true, true
+local equipBestTrail, buyTrails = true, true
+local autoGrade, gradeWithMoney, gradeTarget = true, true, 6 -- 6 = A: 2.25x income in ~30 rolls (S takes ~286)
+local maxSpend = 2 -- % of your cash one grading roll / girl chest may cost
+local gradeShare = 50 -- % of your income cash grading may use (the rest keeps piling up)
+local autoCraft = true
+local freeGirlCases, buyGirlChests = true, false
+local autoCoins = true
+
+local stats = {grabbed = 0, failed = 0, placed = 0, opened = 0, soldCards = 0, soldPacks = 0, soldFor = 0, upgrades = 0, claims = 0,
+	quests = 0, grades = 0, crafts = 0, girls = 0, coins = 0, trails = 0}
+local activity = "starting"
+local skip = setmetatable({}, {__mode = "k"}) -- pack model -> os.clock() until we leave it alone
+local reported = {}
+local function report(name, err)
+	local key = name .. tostring(err)
+	if not reported[key] then
+		reported[key] = true
+		warn("[card hub] " .. name .. ": " .. tostring(err))
+	end
+end
+
+---------------------------------------------------------------- moving
+
+-- ask the game to load the area around pos, but never wait on it for long:
+-- RequestStreamAroundAsync can hang forever (it ignores its own time-out), so it runs on its own thread
+local streamPending = false
+local function streamAround(pos, maxWait)
+	if streamPending then return false end -- one stuck request is enough: don't queue more behind it
+	streamPending = true
+	local done = false
+	task.spawn(function()
+		pcall(function() LocalPlayer:RequestStreamAroundAsync(pos, 2) end)
+		done = true
+		streamPending = false
+	end)
+	local started = os.clock()
+	while not done and os.clock() - started < (maxWait or 1) do task.wait(0.03) end
+	E()
+	return done
+end
+
+-- instant move (the server accepts it); far trips load the destination first unless told not to
+local function teleport(pos, lookAt, noStream)
+	local root = rootPart()
+	if not root then return end
+	if not noStream and (pos - root.Position).Magnitude > 300 then streamAround(pos, 1.2) end
+	root = rootPart()
+	if not root then return end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	root.CFrame = lookAt and CFrame.new(pos, Vector3.new(lookAt.X, pos.Y, lookAt.Z)) or CFrame.new(pos)
+	local hum = humanoid()
+	if hum then hum:MoveTo(pos) end -- don't keep walking toward an older target
+end
+
+-- normal walking along a computed path; returns true on arrival (or when stopWhen() says so)
+local function walkTo(goal, arrive, timeout, stopWhen)
+	arrive = arrive or 3
+	local hum, root = humanoid(), rootPart()
+	if not (hum and root) then return false end
+	local started = os.clock()
+	local best, bestAt = math.huge, os.clock()
+	local wps, wi, planning = nil, 0, false
+	local function plan()
+		if planning then return end
+		planning = true
+		local from = root.Position
+		task.spawn(function()
+			local to = goal
+			local v = goal - from
+			if flat(v).Magnitude > 250 then to = from + v.Unit * 250 end -- long trips: plan in pieces
+			local path = PathfindingService:CreatePath({AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6})
+			local ok = pcall(function() path:ComputeAsync(from, to) end)
+			E()
+			if ok and path.Status == Enum.PathStatus.Success then wps, wi = path:GetWaypoints(), 1 else wps = nil end
+			planning = false
+		end)
+	end
+	plan()
+	while alive do
+		hum, root = humanoid(), rootPart()
+		if not (hum and root) or hum.Health <= 0 then return false end
+		if stopWhen and stopWhen() then return true end
+		local pos = root.Position
+		local d = flat(goal - pos).Magnitude
+		if d <= arrive then hum:MoveTo(pos) return true end
+		if os.clock() - started > (timeout or 30) then hum:MoveTo(pos) return false end
+		if d < best - 1 then best, bestAt = d, os.clock() end
+		local stuck = os.clock() - bestAt
+		if stuck > 1 then hum.Jump = true end
+		if stuck > 2.5 and not planning then bestAt = os.clock() plan() end
+		local aim = goal
+		if wps then
+			while wi <= #wps and flat(wps[wi].Position - pos).Magnitude < 6 do wi += 1 end
+			if wi > #wps then
+				wps = nil
+				if d > 20 then plan() end
+			else
+				aim = wps[wi].Position
+				if wps[wi].Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+			end
+		end
+		hum:MoveTo(aim)
+		task.wait(0.1)
+		E()
+	end
+	return false
+end
+
+local function moveTo(pos, arrive, lookAt)
+	if teleportMode then
+		teleport(pos, lookAt)
+		task.wait(0.15)
+		E()
+		return true
+	end
+	return walkTo(pos, arrive or 3, 40)
+end
+
+-- onto your treadmill (on your plot, inside spawn, so it also delivers a carried pack).
+-- Teleporting home never waits for anything: not even when it's 8000 studs away.
+local function goHome()
+	local sp = standPoint()
+	if not sp then
+		if teleportMode then teleport(Vector3.new(0, 3, -30), nil, true) else walkTo(Vector3.new(0, 3, -30), 3, 60) end
+		return
+	end
+	local root = rootPart()
+	if root and flat(sp - root.Position).Magnitude <= 2 then return end
+	if teleportMode then
+		teleport(sp, nil, true)
+	else
+		walkTo(sp, 1.5, 90)
+	end
+end
+
+-- wait (frame by frame) until cond() is true; false after timeout seconds
+local function waitUntil(cond, timeout)
+	local started = os.clock()
+	while not cond() do
+		if os.clock() - started > timeout or not alive then return false end
+		RunService.Heartbeat:Wait()
+	end
+	return true
+end
+
+---------------------------------------------------------------- which pack next
+
+-- walking only: the farthest location whose boss you can outrun (the game's own rule: its sign speed)
+local freeWalkSpeed = 16
+local function safeLocation()
+	local best = 0
+	for i = 1, 40 do
+		local loc = BossConfig and BossConfig.Locations and BossConfig.Locations[i]
+		if not loc then break end
+		local open = not (Cards.HiddenLocations and Cards.HiddenLocations[i])
+		if open and freeWalkSpeed >= (loc.base or math.huge) * (1 + bossMargin / 100) then best = i end
+	end
+	return best
+end
+
+local function packPosition(m)
+	if m:GetAttribute("State") == "Ground" then
+		local okP, piv = pcall(m.GetPivot, m)
+		if okP and #m:GetChildren() > 0 then return piv.Position end
+	end
+	local cf = m:GetAttribute("RestCFrame") or m:GetAttribute("BaseCFrame")
+	if typeof(cf) == "CFrame" then return cf.Position end
+	local okP, piv = pcall(m.GetPivot, m)
+	return okP and piv.Position or nil
+end
+
+local function packAvailable(m)
+	if not m.Parent then return false end
+	local st = m:GetAttribute("State")
+	return (st == "Pedestal" or st == "Ground") and (tonumber(m:GetAttribute("CarrierUserId")) or 0) == 0
+end
+
+local function inventoryRoom()
+	return (attr("PacksCount") or 0) < (attr("InvPacksMax") or 125) - 1
+end
+
+local function pickTarget()
+	if not inventoryRoom() then return nil end
+	local runtime = workspace:FindFirstChild("PackRuntime")
+	if not runtime then return nil end
+	local root = rootPart()
+	local here = root and root.Position or Vector3.zero
+	local maxLoc = teleportMode and math.huge or safeLocation()
+	local now = os.clock()
+	local best, bestScore
+	for _, folder in ipairs(runtime:GetChildren()) do
+		for _, m in ipairs(folder:GetChildren()) do
+			local owner = m.Name:match("_(%d+)$")
+			local wanted = (owner == nil and grabShared) or (owner == myIdText and grabPersonal)
+			if wanted and m:GetAttribute("Rarity") and packAvailable(m) and (skip[m] or 0) < now then
+				local loc = tonumber(m:GetAttribute("Loc")) or tonumber(m:GetAttribute("Location"))
+				local order = rarityOrder(m:GetAttribute("Rarity"))
+				if loc and loc <= maxLoc and order >= minRarity then
+					local pos = packPosition(m)
+					if pos then
+						local dist = (pos - here).Magnitude
+						local score
+						if teleportMode then
+							score = order * 1e6 - dist -- every grab takes ~1 s anywhere: best rarity first
+						else
+							score = (3 ^ order) / (dist / math.max(freeWalkSpeed, 16) * 2 + 3) -- value per second of running
+						end
+						if not bestScore or score > bestScore then
+							best, bestScore = {model = m, rarity = m:GetAttribute("Rarity"), order = order, loc = loc, pos = pos}, score
+						end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function findPrompt(m) return m.Parent and m:FindFirstChild("TakePrompt", true) end
+
+-- standing height over the floor at x, z (packs on the ground sit lower than on a pedestal)
+local groundParams = RaycastParams.new()
+groundParams.FilterType = Enum.RaycastFilterType.Exclude
+local function standHeight(x, z, aroundY)
+	local c = character()
+	groundParams.FilterDescendantsInstances = c and {c} or {}
+	local hit = workspace:Raycast(Vector3.new(x, aroundY + 12, z), Vector3.new(0, -40, 0), groundParams)
+	return hit and hit.Position.Y + 3 or aroundY - 1.6
+end
+
+local lastGrab = {} -- timings of the last grab, for the debug view
+
+local function grabByTeleport(t)
+	local m = t.model
+	local packs0 = attr("PacksCount") or 0
+	local base = packPosition(m) or t.pos
+	local t0 = os.clock()
+	-- no RequestStreamAroundAsync: it jams, and the pack streams in on its own within ~0.1 s of landing
+	local sx, sz = base.X, base.Z - 4
+	local spot = Vector3.new(sx, standHeight(sx, sz, base.Y), sz)
+	local face = Vector3.new(base.X, spot.Y, base.Z)
+	teleport(spot, base, true)
+	local tLand = os.clock()
+	local function holdSpot()
+		local root = rootPart()
+		if root and root.Position.Y < spot.Y - 3 then -- the floor isn't loaded yet: hold the spot instead of falling
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.CFrame = CFrame.new(spot, face)
+		end
+	end
+	local prompt
+	waitUntil(function()
+		holdSpot()
+		prompt = findPrompt(m)
+		return prompt ~= nil
+	end, 2.5)
+	E()
+	local carried, tCarry = false, nil
+	if prompt and prompt.Enabled and packAvailable(m) then
+		-- the server checks the distance with the position it has for us, which trails the teleport:
+		-- fire ~0.3 s after landing (earlier gets refused), then retry quickly until it says we carry it
+		waitUntil(function() holdSpot() return os.clock() - tLand >= 0.3 end, 1)
+		for attempt = 1, 3 do
+			pcall(fireproximityprompt, prompt)
+			E()
+			if waitUntil(function() holdSpot() return attr("Carrying") == true end, 0.45) then
+				carried, tCarry = true, os.clock()
+				break
+			end
+			if not packAvailable(m) then break end
+			prompt = findPrompt(m) or prompt
+		end
+	end
+	goHome() -- the same frame the server says we have it
+	local tHome = os.clock()
+	if not carried then
+		lastGrab = {result = prompt and "notaken" or "noprompt", total = tHome - t0}
+		return false, lastGrab.result
+	end
+	local sp = standPoint()
+	local delivered = waitUntil(function()
+		local root = rootPart()
+		if sp and root and root.Position.Y < sp.Y - 4 then -- plot area not loaded yet: stay put instead of falling
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.CFrame = CFrame.new(sp)
+		end
+		return not attr("Carrying")
+	end, 3)
+	E()
+	local ok = delivered and (attr("PacksCount") or 0) >= packs0
+	lastGrab = {
+		result = ok and "delivered" or "lost",
+		load = tLand - t0, -- stream + teleport out
+		take = tCarry - tLand, -- landing until the server says we carry it
+		home = tHome - tCarry, -- carrying until we're back on the plot
+		deliver = os.clock() - tHome, -- back on the plot until the pack is ours
+		total = os.clock() - t0,
+	}
+	return ok, lastGrab.result
+end
+
+local function grabByWalking(t)
+	local m = t.model
+	local packs0 = attr("PacksCount") or 0
+	local pos = packPosition(m) or t.pos
+	walkTo(pos, 6, 120, function() return not packAvailable(m) end)
+	if not packAvailable(m) then return false, "gone" end
+	local prompt
+	local s = os.clock()
+	repeat
+		prompt = findPrompt(m)
+		if not prompt then walkTo(pos, 2, 2) end
+	until prompt or os.clock() - s > 5 or not alive
+	if not prompt then return false, "noprompt" end
+	pcall(fireproximityprompt, prompt)
+	E()
+	s = os.clock()
+	repeat task.wait(0.05) until attr("Carrying") or os.clock() - s > 1.5
+	if not attr("Carrying") then return false, "notaken" end
+	-- run straight back into spawn; the boss can't keep up at this location
+	local root = rootPart()
+	local entry = Vector3.new(math.clamp(root and root.Position.X or 0, -55, 55), 3, -15)
+	walkTo(entry, 2, 150, function() return not attr("Carrying") end)
+	s = os.clock()
+	repeat task.wait(0.1) until not attr("Carrying") or os.clock() - s > 3
+	E()
+	local ok = (attr("PacksCount") or 0) > packs0
+	return ok, ok and "delivered" or "lost"
+end
+
+---------------------------------------------------------------- plot: place, open, binder
+
+local recentSpots = {} -- spots we just placed on (the server adds the pack a moment later)
+local function freeSpot()
+	local folder = plotPacksFolder()
+	if not folder then return nil end
+	local existing = {}
+	for _, c in ipairs(folder:GetChildren()) do
+		local x, z = c:GetAttribute("X"), c:GetAttribute("Z")
+		if x and z then table.insert(existing, {X = x, Z = z}) end
+	end
+	local now = os.clock()
+	for i = #recentSpots, 1, -1 do
+		if now - recentSpots[i].at > 3 then table.remove(recentSpots, i) else table.insert(existing, {X = recentSpots[i].X, Z = recentSpots[i].Z}) end
+	end
+	local A, F = PackPlacement.Area, PackPlacement.Footprint
+	local gap = PackPlacement.Gap or 0.4
+	local depth = A.MinDepth + F.Y / 2
+	while depth <= A.MaxDepth - F.Y / 2 + 1e-6 do -- front rows first
+		local x = A.MinX + F.X / 2
+		while x <= A.MaxX - F.X / 2 + 1e-6 do
+			local ok, valid = pcall(PackPlacement.Check, x, -depth, existing)
+			if ok and valid then return {x, -depth} end
+			x += F.X + gap
+		end
+		depth += F.Y + gap
+	end
+	return nil
+end
+
+local function placePacks()
+	local d = state()
+	local list = {}
+	for uid, p in pairs(d.Packs or {}) do
+		if type(p) == "table" then
+			local order = rarityOrder(p.Rarity)
+			if order >= sellPacksBelow or not sellPacks then table.insert(list, {uid = tostring(uid), order = order}) end
+		end
+	end
+	if #list == 0 then return end
+	table.sort(list, function(a, b) return a.order > b.order end) -- best packs get the plot space
+	for _, e in ipairs(list) do
+		if not (alive and autoPlace) then return end
+		local spot = freeSpot()
+		if not spot then return end
+		if not nearPlot() then return end -- out grabbing: place when we're back
+		local ok, reason = invoke("PlacePack", e.uid, spot[1], spot[2])
+		if ok then
+			stats.placed += 1
+			table.insert(recentSpots, {X = spot[1], Z = spot[2], at = os.clock()})
+		elseif reason == "taken" then
+			table.insert(recentSpots, {X = spot[1], Z = spot[2], at = os.clock()})
+		else
+			if reason ~= "far" then report("place", reason) end
+			return
+		end
+	end
+end
+
+local binderDirty, lastFill = true, 0
+local sellNow = false -- set when the card inventory is full
+local function openReady()
+	local folder = plotPacksFolder()
+	if not folder then return end
+	for _, pk in ipairs(folder:GetChildren()) do
+		if not (alive and autoOpen and nearPlot()) then return end
+		if pk:GetAttribute("Ready") == true and pk:GetAttribute("OwnerUserId") == myId and not pk:GetAttribute("Opening") then
+			local ok, reason = invoke("OpenPack", pk:GetAttribute("Uid") or pk.Name)
+			if ok then
+				stats.opened += 1
+				binderDirty = true
+			elseif reason == "full" then
+				sellNow = true
+				return
+			end
+		end
+	end
+end
+
+local function fillBinder()
+	if not (binderDirty or os.clock() - lastFill > 60) then return end
+	binderDirty, lastFill = false, os.clock()
+	invoke("BinderAction", "FillBest")
+end
+
+---------------------------------------------------------------- rewards + index
+
+local lastClaim = {}
+local function claimOnce(key, every, fn)
+	if os.clock() - (lastClaim[key] or 0) < every then return end
+	lastClaim[key] = os.clock()
+	local ok = fn()
+	if ok then stats.claims += 1 end
+end
+
+local function claimRewards()
+	if (attr("UnclaimedIndex") or 0) > 0 then
+		claimOnce("index", 3, function()
+			local d = state()
+			local any = false
+			for id in pairs(d.Index or {}) do
+				if not (d.IndexClaimed and d.IndexClaimed[id]) then
+					if invoke("ClaimIndex", id) then any = true end
+				end
+			end
+			return any
+		end)
+	end
+	if (attr("PlaytimeClaimable") or 0) > 0 then claimOnce("playtime", 5, function() return invoke("PlaytimeReward", "ClaimAll") end) end
+	if (attr("DailyClaimable") or 0) > 0 then claimOnce("daily", 5, function() return invoke("DailyReward", "ClaimAll") end) end
+	if (attr("SoloPassClaimable") or 0) > 0 then claimOnce("solo", 5, function() return invoke("SoloPass", "ClaimAll") end) end
+	if (tonumber(attr("WheelSpins")) or 0) >= 1 then claimOnce("wheel", 6, function() return invoke("Wheel", "Spin") end) end
+end
+
+-- quests: finished daily / weekly quests, then pass tiers and the bonus level
+local function claimQuests()
+	if not QuestInfo then return end
+	claimOnce("quests", 10, function()
+		local q = state().Quests
+		if type(q) ~= "table" then return false end
+		local any = false
+		for _, kind in ipairs({"Daily", "Weekly"}) do
+			for i, entry in ipairs(q[kind] or {}) do
+				local ok, _, done, claimed = G(QuestInfo.EntryState, entry)
+				if ok and done and not claimed and invoke("Quests", "Claim", kind, i) then
+					any = true
+					stats.quests += 1
+				end
+			end
+		end
+		q = state().Quests or q
+		local okC, n = G(QuestInfo.ClaimableCount, q)
+		if okC and (tonumber(n) or 0) > 0 and invoke("Quests", "ClaimAll") then any = true end
+		local okB, b = G(QuestInfo.BonusReady, q)
+		if okB and (tonumber(b) or 0) > 0 and invoke("Quests", "ClaimBonus") then any = true end
+		return any
+	end)
+end
+
+-- boss pass tiers you've reached, and the welcome-back gift
+local function claimPasses()
+	if autoBossPass and BossPassInfo and (attr("BossPassClaimable") or 0) > 0 then
+		claimOnce("bosspass", 10, function()
+			local d = state()
+			local kills = tonumber(attr("BossKills")) or 0
+			local claimed = (d.BossPass and d.BossPass.Claimed) or {}
+			local any = false
+			for _, tier in ipairs(BossPassInfo.Tiers or {}) do
+				local need = type(tier) == "table" and tonumber(tier.Kills)
+				if need and need <= kills and not claimed[tostring(need)] and not claimed[need] then
+					if invoke("BossPass", "Claim", need) then any = true end
+				end
+			end
+			return any
+		end)
+	end
+	if autoWelcome and attr("WelcomeBackGift") == true then
+		claimOnce("welcome", 600, function() return invoke("ClaimWelcomeBack") end)
+	end
+end
+
+-- how many copies of each card the craft recipes want (so selling leaves them alone)
+local craftNeedCache, craftNeedAt = {}, 0
+local function craftNeeds()
+	if os.clock() - craftNeedAt < 60 then return craftNeedCache end
+	craftNeedAt = os.clock()
+	local need = {}
+	for _, col in ipairs((CraftRecipes and CraftRecipes.Collections) or {}) do
+		local okH, hidden = G(CraftRecipes.CollectionHidden, col.Id) -- it takes the collection's Id, not the table
+		if not (okH and hidden) then
+			for _, r in ipairs(col.List or {}) do
+				for id, n in pairs(r.Need or {}) do need[id] = math.max(need[id] or 0, tonumber(n) or 0) end
+			end
+		end
+	end
+	craftNeedCache = need
+	return need
+end
+
+---------------------------------------------------------------- selling
+
+local lastSell = 0
+local function favoriteUids(d)
+	local set = {}
+	if type(d.FavoriteCard) == "string" and d.FavoriteCard ~= "" then set[d.FavoriteCard] = true end
+	if type(d.BinderFavs) == "table" then
+		for _, v in pairs(d.BinderFavs) do if type(v) == "string" and v ~= "" then set[v] = true end end
+	end
+	return set
+end
+
+local function cardRarityOrder(card)
+	local def = Cards.ById and Cards.ById[card.Id]
+	return def and rarityOrder(def.Rarity) or 0
+end
+
+local function sellLists()
+	local d = state()
+	local cards, packs = {}, {}
+	if sellCards then
+		local favs = favoriteUids(d)
+		local keep = autoCraft and craftNeeds() or {} -- copies the recipes still want stay
+		local kept = {}
+		for uid, c in pairs(d.Cards or {}) do
+			if type(c) == "table" and (tonumber(c.Slot) or 0) == 0 and not c.Locked and not favs[uid] then
+				local unclaimed = d.Index and d.Index[c.Id] and not (d.IndexClaimed and d.IndexClaimed[c.Id])
+				if (kept[c.Id] or 0) < (keep[c.Id] or 0) then
+					kept[c.Id] = (kept[c.Id] or 0) + 1
+				elseif not unclaimed and cardRarityOrder(c) < keepCardsFrom then
+					table.insert(cards, tostring(uid))
+				end
+			end
+		end
+	end
+	if sellPacks then
+		local list = {}
+		for uid, p in pairs(d.Packs or {}) do
+			if type(p) == "table" then
+				local ok, price = pcall(SellPrices.Pack, p)
+				table.insert(list, {uid = tostring(uid), price = ok and tonumber(price) or 0, order = rarityOrder(p.Rarity)})
+			end
+		end
+		E()
+		table.sort(list, function(a, b) return a.price < b.price end) -- cheapest go first
+		local left = #list
+		for _, e in ipairs(list) do
+			if e.order < sellPacksBelow or left > keepPacks then
+				table.insert(packs, e.uid)
+				left -= 1
+			end
+		end
+	end
+	return cards, packs
+end
+
+local lastSellCheck = 0
+local function sellDue()
+	if not (sellCards or sellPacks) then return false end
+	if os.clock() - lastSell < (sellNow and 3 or 25) then return false end
+	if os.clock() - lastSellCheck < 2 then return false end -- pricing every pack is work: not every tick
+	lastSellCheck = os.clock()
+	local cards, packs = sellLists()
+	local cardsMax = attr("InvCardsMax") or 250
+	return #packs > 0 or #cards >= 15 or (#cards > 0 and (sellNow or (attr("CardsCount") or 0) >= cardsMax - 20)), cards, packs
+end
+
+local function doSell(cards, packs)
+	lastSell = os.clock()
+	sellNow = false
+	local p = sellPoint()
+	if not p then return end
+	local root = rootPart()
+	if root and (p - root.Position).Magnitude > 6 then
+		if teleportMode then teleport(p) task.wait(0.3) else walkTo(p, 4, 40) end
+		E()
+	end
+	local ok, reason, total = invoke("SellItems", cards, packs)
+	if ok then
+		stats.soldCards += #cards
+		stats.soldPacks += #packs
+		stats.soldFor += tonumber(total) or 0
+	else
+		report("sell", reason)
+	end
+end
+
+---------------------------------------------------------------- upgrades
+
+local lastUpgrade = 0
+local function upgradePrice(kind)
+	if kind == "Binder" then
+		local lv = attr("BinderLevel") or 1
+		local nextLv = Config.Binder and Config.Binder.Levels and Config.Binder.Levels[lv + 1]
+		return nextLv and nextLv.Price
+	elseif kind == "Treadmill" then
+		local lv = attr("TreadmillLevel") or 0
+		local nextLv = Config.Treadmill and Config.Treadmill.Levels and Config.Treadmill.Levels[lv + 1]
+		return nextLv and nextLv.Price
+	end
+end
+
+local function nextUpgrade()
+	if os.clock() - lastUpgrade < 2 then return nil end
+	local money = tonumber(attr("Money")) or 0
+	local best, bestPrice
+	for kind, on in pairs({Binder = upgradeBinder, Treadmill = upgradeTreadmill}) do
+		local price = on and upgradePrice(kind)
+		if price and price <= money and (not bestPrice or price < bestPrice) then best, bestPrice = kind, price end
+	end
+	return best, bestPrice
+end
+
+local upgradeFails = {}
+local function doUpgrade(kind)
+	lastUpgrade = os.clock()
+	local plot = myPlot()
+	local sign = plot and plot:FindFirstChild(kind .. "UpgradeSign")
+	local root = rootPart()
+	if sign and root then
+		local cf = sign:GetPivot()
+		if flat(cf.Position - root.Position).Magnitude > 18 then
+			moveTo(cf.Position + cf.LookVector * 6 + Vector3.new(0, 3, 0), 4)
+		end
+	end
+	local level0 = attr(kind .. "Level")
+	fire("BuyUpgrade", kind)
+	local s = os.clock()
+	repeat task.wait(0.1) until attr(kind .. "Level") ~= level0 or os.clock() - s > 1.5
+	E()
+	if attr(kind .. "Level") ~= level0 then
+		stats.upgrades += 1
+		upgradeFails[kind] = 0
+		return true
+	end
+	upgradeFails[kind] = (upgradeFails[kind] or 0) + 1
+	if upgradeFails[kind] >= 3 then lastUpgrade = os.clock() + 30 end -- something's off: back off a while
+	return false
+end
+
+---------------------------------------------------------------- extras at the spawn stations
+
+local function stationPoint(name)
+	local ok, p = pcall(function()
+		local s = workspace.Map.Spawn.Stands:FindFirstChild(name)
+		return s and s:FindFirstChild("PromptPoint", true).Position
+	end)
+	return ok and p or nil
+end
+
+local function goNear(point)
+	local root = rootPart()
+	if not point or (root and (point - root.Position).Magnitude <= 8) then return end
+	if teleportMode then
+		teleport(point + Vector3.new(0, 0.5, 0), nil, true)
+		task.wait(0.25)
+		E()
+	else
+		walkTo(point, 5, 40)
+	end
+end
+
+local GRADE_RANK = {F = 1, E = 2, D = 3, C = 4, B = 5, A = 6, S = 7, SS = 8}
+local GRADE_NAMES = {"F", "E", "D", "C", "B", "A", "S", "SS"}
+local function variationMult(v)
+	local info = v and Cards.Variations and Cards.Variations[v]
+	return info and tonumber(info.Income) or 1
+end
+local function gradeMult(g)
+	local m = g and Cards.Grades and Cards.Grades[g]
+	if type(m) == "table" then m = m.Income or m.Mult end
+	return tonumber(m) or 1
+end
+local function cardIncome(c)
+	local def = Cards.ById and Cards.ById[c.Id]
+	return (def and tonumber(def.Income) or 0) * variationMult(c.Variation) * gradeMult(c.Grade)
+end
+
+-- grading: a roll REPLACES the grade (it can go down), S is 0.3% a roll and guaranteed after 250.
+-- So: best binder card first, roll until it reaches the target. Tokens alone are never spent on a card
+-- that already has B or better (a handful of rolls would most likely drop it); cash rolls keep going.
+local lastGradeCheck = 0
+-- cash rolls come out of a budget that fills with grade_share % of your income (at most 10 min of it banked)
+local gradeBudget, gradeBudgetAt = 0, os.clock()
+local function gradeBudgetNow()
+	local now = os.clock()
+	local income = tonumber(attr("IncomePerSecond")) or 0
+	gradeBudget = math.min(gradeBudget + income * (now - gradeBudgetAt) * gradeShare / 100, income * 600)
+	gradeBudgetAt = now
+	return gradeBudget
+end
+local function cashRollOk(price)
+	return price and price > 0 and price <= (tonumber(attr("Money")) or 0) * maxSpend / 100 and price <= gradeBudgetNow()
+end
+
+local function gradePlan()
+	if not (autoGrade and GradeInfo) or os.clock() - lastGradeCheck < 3 then return nil end
+	lastGradeCheck = os.clock()
+	local okU, unlocked = G(GradeInfo.IsUnlocked, LocalPlayer)
+	if okU and unlocked == false then return nil end
+	local tokens = tonumber(attr("GradeTokens")) or 0
+	local money = tonumber(attr("Money")) or 0
+	local d = state()
+	local list = {}
+	for uid, c in pairs(d.Cards or {}) do
+		if type(c) == "table" and (tonumber(c.Slot) or 0) > 0 and (GRADE_RANK[c.Grade or ""] or 0) < gradeTarget then
+			table.insert(list, {uid = tostring(uid), card = c, income = cardIncome(c)})
+		end
+	end
+	table.sort(list, function(a, b) return a.income > b.income end)
+	for _, e in ipairs(list) do
+		if gradeWithMoney then
+			local ok, price = G(GradeInfo.Price, e.card)
+			if cashRollOk(ok and tonumber(price)) then return e, tokens > 0 end
+		end
+		if tokens > 0 and (GRADE_RANK[e.card.Grade or ""] or 0) < GRADE_RANK.B then return e, true end
+	end
+	return nil
+end
+
+-- returns true when the burst ended with rolls still to do (stay at the machine for the next one)
+local function doGrading(target, useToken)
+	local point = stationPoint("GradeMachine")
+	goNear(point)
+	for burst = 1, 9 do -- a short burst, then the loop gets a turn (new packs may be up)
+		if burst == 9 then
+			lastGradeCheck = 0 -- more to do: plan again right away
+			return true
+		end
+		if not (alive and autoGrade) then return end
+		local price
+		if not useToken then -- a cash roll: it has to fit the per-roll cap and the income budget
+			local okP, p = G(GradeInfo.Price, target.card)
+			price = okP and tonumber(p)
+			if not cashRollOk(price) then return end
+		end
+		local ok, reason, grade = invoke("GradeCard", target.uid, useToken)
+		if ok then
+			stats.grades += 1
+			if price then gradeBudget -= price end
+			if (GRADE_RANK[grade or ""] or 0) >= gradeTarget then
+				Window:Notify(("graded %s to %s"):format(tostring(target.card.Id), tostring(grade)), "ok", 4)
+				return
+			end
+		elseif reason == "far" then
+			if point then teleport(point + Vector3.new(0, 0.5, 0), nil, true) end
+		elseif reason == "cooldown" or reason == "busy" then
+			task.wait(0.6)
+		else
+			if reason ~= "money" then report("grade", reason) end
+			lastGradeCheck = os.clock() + 20
+			return
+		end
+		task.wait(0.75)
+		E()
+		local c = (state().Cards or {})[target.uid]
+		if not c or (tonumber(c.Slot) or 0) == 0 then return end -- it left the binder
+		target.card = c
+		if useToken and (tonumber(attr("GradeTokens")) or 0) <= 0 then
+			if not gradeWithMoney then return end
+			useToken = false
+		end
+	end
+end
+
+-- trails multiply treadmill speed: wear the best one you own, buy a better one when it's cheap for you
+local function trailEntries()
+	local src = TrailsInfo and (TrailsInfo.List or TrailsInfo.Trails or TrailsInfo) or {}
+	local out = {}
+	for _, t in pairs(src) do
+		if type(t) == "table" and t.Id and tonumber(t.Mult) then table.insert(out, t) end
+	end
+	return out
+end
+local lastTrailCheck = 0
+local function trailPlan()
+	if not (equipBestTrail or buyTrails) or os.clock() - lastTrailCheck < 10 then return nil end
+	lastTrailCheck = os.clock()
+	local owned = state().Trails or {}
+	local money = tonumber(attr("Money")) or 0
+	local bestOwned, bestMult = nil, 0
+	for _, t in ipairs(trailEntries()) do
+		if owned[t.Id] and t.Mult > bestMult then bestOwned, bestMult = t.Id, t.Mult end
+	end
+	if buyTrails then
+		local buy, buyMult
+		for _, t in ipairs(trailEntries()) do
+			local price = tonumber(t.Price or t.Cost)
+			if not owned[t.Id] and price and price <= money * 0.25 and t.Mult > bestMult and (not buyMult or t.Mult > buyMult) then
+				buy, buyMult = t.Id, t.Mult
+			end
+		end
+		if buy then return "Buy", buy end
+	end
+	if equipBestTrail and bestOwned and attr("Trail") ~= bestOwned then return "Equip", bestOwned end
+	return nil
+end
+local function doTrail(action, id)
+	goNear(stationPoint("TrailShop"))
+	local ok, reason = invoke("TrailAction", action, id)
+	if ok and action == "Buy" then
+		stats.trails += 1
+		Window:Notify("bought the " .. id .. " trail", "ok", 4)
+		ok, reason = invoke("TrailAction", "Equip", id)
+	end
+	if not ok and reason ~= "owned" then
+		report("trail", reason)
+		lastTrailCheck = os.clock() + 50
+	end
+end
+
+-- crafting: when you hold every copy a recipe needs (binder, locked and favourite cards are never used)
+local lastCraftCheck = 0
+local function craftPlan()
+	if not (autoCraft and CraftRecipes and CraftRecipes.Collections) or os.clock() - lastCraftCheck < 20 then return nil end
+	lastCraftCheck = os.clock()
+	local d = state()
+	local favs = favoriteUids(d)
+	local free = {}
+	for uid, c in pairs(d.Cards or {}) do
+		if type(c) == "table" and (tonumber(c.Slot) or 0) == 0 and not c.Locked and not favs[uid] then
+			free[c.Id] = free[c.Id] or {}
+			table.insert(free[c.Id], {uid = tostring(uid), v = variationMult(c.Variation)})
+		end
+	end
+	for _, col in ipairs(CraftRecipes.Collections) do
+		local okH, hidden = G(CraftRecipes.CollectionHidden, col.Id) -- it takes the collection's Id, not the table
+		if not (okH and hidden) then
+			for _, r in ipairs(col.List or {}) do
+				local okR, rHidden = G(CraftRecipes.RecipeHidden, r)
+				if not (okR and rHidden) and type(r.Need) == "table" and r.Index then
+					local ready = true
+					for id, n in pairs(r.Need) do
+						if not free[id] or #free[id] < (tonumber(n) or 0) then ready = false break end
+					end
+					if ready then
+						-- the main card's copy decides the result: use your best one; plain copies for the rest
+						local uids, used = {}, {}
+						local main = r.Main
+						if main and free[main] then
+							table.sort(free[main], function(a, b) return a.v > b.v end)
+							table.insert(uids, free[main][1].uid)
+							used[free[main][1].uid] = true
+						end
+						for id, n in pairs(r.Need) do
+							local list = free[id]
+							table.sort(list, function(a, b) return a.v < b.v end)
+							local want = (tonumber(n) or 0) - (id == main and 1 or 0)
+							for _, e in ipairs(list) do
+								if want <= 0 then break end
+								if not used[e.uid] then
+									table.insert(uids, e.uid)
+									used[e.uid] = true
+									want -= 1
+								end
+							end
+						end
+						return r, uids
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+local function doCraft(r, uids)
+	goNear(stationPoint("CraftTable"))
+	local ok, reason, result = invoke("Craft", r.Index, uids)
+	if ok then
+		stats.crafts += 1
+		binderDirty = true
+		craftNeedAt = 0
+		Window:Notify(("crafted %s"):format(tostring(type(result) == "table" and result.Id or r.Id)), "ok", 4)
+	else
+		report("craft " .. tostring(r.Id), reason)
+		lastCraftCheck = os.clock() + 120
+	end
+end
+
+-- girl cases: free ones whenever the station has some for you; paid chests only if you allow it
+local girlKeyList
+local function girlKeys()
+	if girlKeyList then return girlKeyList end
+	girlKeyList = {}
+	for k, v in pairs((GirlCaseInfo and GirlCaseInfo.CaseByKey) or {}) do
+		table.insert(girlKeyList, {key = tostring(k), price = type(v) == "table" and tonumber(v.Price) or nil})
+	end
+	table.sort(girlKeyList, function(a, b) return (a.price or 0) < (b.price or 0) end)
+	return girlKeyList
+end
+local lastGirls = 0
+local function girlsDue()
+	return (freeGirlCases or buyGirlChests) and GirlCaseInfo ~= nil and os.clock() - lastGirls > 90
+end
+local function doGirls()
+	lastGirls = os.clock()
+	goNear(stationPoint("GirlCaseStation"))
+	for _, c in ipairs(girlKeys()) do
+		if freeGirlCases then
+			for _ = 1, 10 do -- keep opening while the server hands out free ones
+				if not invoke("Girls", "OpenFree", c.key) then break end
+				stats.girls += 1
+			end
+		end
+		if buyGirlChests and c.price and c.price <= (tonumber(attr("Money")) or 0) * maxSpend / 100 then
+			if invoke("Girls", "Open", c.key, 1) then stats.girls += 1 end
+		end
+	end
+end
+
+-- token rain: stand next to each coin and the game picks it up itself (within 7 studs)
+local coinSkip = setmetatable({}, {__mode = "k"})
+local function coinParts()
+	local folder = workspace:FindFirstChild("TokenRainCoins")
+	if not folder then return {} end
+	local list, now = {}, os.clock()
+	for _, c in ipairs(folder:GetChildren()) do
+		local part = c:IsA("BasePart") and c or c:FindFirstChildWhichIsA("BasePart", true)
+		if part and part.Transparency < 1 and (coinSkip[part] or 0) < now then table.insert(list, part) end
+	end
+	return list
+end
+local function doCoins(parts)
+	local root = rootPart()
+	if not root then return end
+	table.sort(parts, function(a, b) return (a.Position - root.Position).Magnitude < (b.Position - root.Position).Magnitude end)
+	for i = 1, math.min(#parts, 12) do
+		local part = parts[i]
+		if not (alive and autoCoins) then break end
+		if part.Parent and part.Transparency < 1 then
+			teleport(part.Position + Vector3.new(0, 1, 0), nil, true)
+			if waitUntil(function() return not part.Parent or part.Transparency >= 1 end, 0.6) then
+				stats.coins += 1
+			else
+				coinSkip[part] = os.clock() + 15 -- not ours to pick (yet): leave it a while
+			end
+		end
+	end
+	goHome()
+end
+
+---------------------------------------------------------------- the main loops
+
+local function brainStep()
+	local hum, root = humanoid(), rootPart()
+	if not (hum and root) or hum.Health <= 0 then activity = "waiting for character" return end
+	if attr("Down") or attr("Stunned") or attr("Ragdoll") or attr("MonsterStun") then activity = "stunned" return end
+	if not attr("Carrying") and not attr("OnTreadmill") then freeWalkSpeed = math.max(16, hum.WalkSpeed) end
+
+	-- a pack in hand (also one you picked up yourself): bring it home first
+	if attr("Carrying") then
+		activity = "delivering"
+		goHome()
+		return
+	end
+
+	-- token rain coins don't last: first
+	if autoCoins and teleportMode then
+		local parts = coinParts()
+		if #parts > 0 then
+			activity = ("collecting %d rain coins"):format(#parts)
+			doCoins(parts)
+			return
+		end
+	end
+
+	if autoGrab then
+		local t = pickTarget()
+		if t then
+			activity = ("grabbing %s pack at L%d"):format(rarityName(t.order), t.loc)
+			if t.order >= 8 then
+				Window:Notify(("%s pack at L%d - grabbing it"):format(rarityName(t.order), t.loc), "ok", 5)
+			end
+			local ok, why
+			if teleportMode then ok, why = grabByTeleport(t) else ok, why = grabByWalking(t) end
+			if ok then
+				stats.grabbed += 1
+			else
+				stats.failed += 1
+				skip[t.model] = os.clock() + (why == "gone" and 5 or 30)
+			end
+			return
+		end
+	end
+
+	local due, cards, packs = sellDue()
+	if due then
+		activity = ("selling %d cards, %d packs"):format(#cards, #packs)
+		doSell(cards, packs)
+		goHome()
+		return
+	end
+
+	if upgradeBinder or upgradeTreadmill then
+		local kind, price = nextUpgrade()
+		if kind then
+			activity = ("buying %s upgrade ($%s)"):format(kind:lower(), short(price))
+			doUpgrade(kind)
+			return
+		end
+	end
+
+	-- extras at the spawn stations (each a short visit, so new packs never wait long);
+	-- the quick ones first, grading last (it can go on for a long time)
+	local trailAction, trailId = trailPlan()
+	if trailAction then
+		activity = ("trail: %s %s"):format(trailAction:lower(), trailId)
+		doTrail(trailAction, trailId)
+		goHome()
+		return
+	end
+	local recipe, uids = craftPlan()
+	if recipe then
+		activity = ("crafting %s"):format(tostring(recipe.Id))
+		doCraft(recipe, uids)
+		goHome()
+		return
+	end
+	if girlsDue() then
+		activity = "girl cases"
+		doGirls()
+		goHome()
+		return
+	end
+	local target, useToken = gradePlan()
+	if target then
+		activity = ("grading %s (%s)"):format(tostring(target.card.Id), useToken and "tokens" or "cash")
+		if not doGrading(target, useToken) then goHome() end
+		return
+	end
+
+	if autoTreadmill then
+		activity = "training on the treadmill"
+		goHome()
+		return
+	end
+	activity = "idle"
+end
+
+local function choresStep()
+	if autoOpen then openReady() end
+	if autoPlace then placePacks() end
+	if autoBinder then fillBinder() end
+	if autoRewards then claimRewards() end
+	if autoQuests then claimQuests() end
+	claimPasses()
+end
+
+---------------------------------------------------------------- UI
+
+Window = Phosphor:CreateWindow({
+	Name = "card_hub",
+	ConfigName = "cardhub", -- workspace/phosphor/cardhub_<slot>.json
+	-- what auto_reload runs after a teleport: the latest version from GitHub
+	Reload = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/EyeSaberYT/PhosphorHub/main/games/StealAnAnimeGirlCard.lua"))()',
+	HideKey = Enum.KeyCode.RightShift,
+	Width = 470,
+	Height = 520,
+})
+-- the controls live in H (also the debug handle) and the live labels in UI: Luau allows only
+-- 200 locals per function, and this file's top level is close to that already
+getgenv().__cardhub = {}
+local H = getgenv().__cardhub
+local UI = {}
+
+-- a rarity slider with a line under it that names the chosen rarity (the numbers alone mean nothing)
+local function raritySlider(tab, o, describe)
+	local label
+	local apply = o.Callback
+	o.Callback = function(v)
+		apply(v)
+		if label then label.Text = describe(v) end
+	end
+	tab:Slider(o)
+	label = tab:Label("")
+	return function(v) label.Text = describe(v) end
+end
+
+do
+	local Farm = Window:Tab("farm")
+	Farm:Section("packs")
+	H.grab = Farm:Toggle({Name = "auto_grab", Desc = "grabs packs and brings them home", Default = true, Callback = function(on) autoGrab = on end})
+	H.teleport = Farm:Toggle({Name = "teleport", Desc = "instant grabs anywhere (off = walk, safe spots only)", Default = true, Callback = function(on) teleportMode = on end})
+	H.personal = Farm:Toggle({Name = "my_packs", Desc = "your own packs in L1 + L2", Default = true, Callback = function(on) grabPersonal = on end})
+	H.shared = Farm:Toggle({Name = "shared_packs", Desc = "the shared pedestals from L3 on", Default = true, Callback = function(on) grabShared = on end})
+	raritySlider(Farm, {Name = "min_rarity", Desc = "rarest packs only? (name below)", Min = 1, Max = 11, Step = 1, Default = 1,
+		Callback = function(v) minRarity = v end}, function(v)
+		return v <= 1 and "  -> grabs every pack" or ("  -> grabs %s packs and rarer"):format(rarityName(v))
+	end)(minRarity) -- name the value set right now (saved settings may arrive before the label exists)
+	Farm:Label("  1 common · 2 uncommon · 3 rare · 4 epic · 5 legendary · 6 mythic")
+	Farm:Label("  7 arcane · 8 secret · 9 eternal · 10 divine · 11 op")
+
+	Farm:Section("plot")
+	H.place = Farm:Toggle({Name = "auto_place", Desc = "puts packs on free spots, best first", Default = true, Callback = function(on) autoPlace = on end})
+	H.open = Farm:Toggle({Name = "auto_open", Desc = "opens packs when they're ready", Default = true, Callback = function(on) autoOpen = on end})
+	H.binder = Farm:Toggle({Name = "auto_binder", Desc = "best cards into the binder", Default = true, Callback = function(on) autoBinder = on end})
+
+	Farm:Section("selling")
+	H.sellCards = Farm:Toggle({Name = "sell_cards", Desc = "cards that aren't in the binder", Default = true, Callback = function(on) sellCards = on end})
+	raritySlider(Farm, {Name = "keep_cards_from", Desc = "never sell cards this rare (name below)", Min = 2, Max = 13, Step = 1, Default = 8,
+		Callback = function(v) keepCardsFrom = v end}, function(v)
+		return ("  -> keeps %s cards and rarer, sells the rest"):format(rarityName(v))
+	end)(keepCardsFrom)
+	H.sellPacks = Farm:Toggle({Name = "sell_packs", Desc = "surplus packs, cheapest first", Default = true, Callback = function(on) sellPacks = on end})
+	Farm:Slider({Name = "keep_packs", Desc = "spare packs for free plot spots", Min = 0, Max = 120, Step = 5, Default = 30, Callback = function(v) keepPacks = v end})
+	raritySlider(Farm, {Name = "sell_packs_below", Desc = "sell instead of opening (name below)", Min = 1, Max = 8, Step = 1, Default = 1,
+		Callback = function(v) sellPacksBelow = v end}, function(v)
+		return v <= 1 and "  -> opens every pack" or ("  -> sells packs below %s right away"):format(rarityName(v))
+	end)(sellPacksBelow)
+
+	Farm:Section("live")
+	UI.status = Farm:Label("status: -")
+	UI.money = Farm:Label("money: -")
+	UI.speed = Farm:Label("speed: -")
+	UI.packs = Farm:Label("packs: -")
+	UI.session = Farm:Label("session: -")
+end
+
+local afkConn
+local function setAntiAfk(on)
+	if afkConn then afkConn:Disconnect() afkConn = nil end
+	if on then
+		afkConn = LocalPlayer.Idled:Connect(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end
+end
+
+do
+	local Progress = Window:Tab("progress")
+	Progress:Section("upgrades (cheapest first, cash only)")
+	H.upBinder = Progress:Toggle({Name = "upgrade_binder", Desc = "more binder slots = more income", Default = true, Callback = function(on) upgradeBinder = on end})
+	H.upTreadmill = Progress:Toggle({Name = "upgrade_treadmill", Desc = "more speed per step", Default = true, Callback = function(on) upgradeTreadmill = on end})
+	UI.next = Progress:Label("next: -")
+	Progress:Section("rewards")
+	H.rewards = Progress:Toggle({Name = "claim_rewards", Desc = "index, playtime, daily, pass, wheel", Default = true, Callback = function(on) autoRewards = on end})
+	Progress:Section("training")
+	H.treadmill = Progress:Toggle({Name = "treadmill", Desc = "stands on your treadmill when idle", Default = true, Callback = function(on) autoTreadmill = on end})
+	Progress:Slider({Name = "boss_margin", Desc = "walk mode: % faster than the boss", Min = 0, Max = 30, Step = 1, Default = 3, Callback = function(v) bossMargin = v end})
+	Progress:Section("afk")
+	H.afk = Progress:Toggle({Name = "anti_afk", Desc = "no idle kick / afk rejoin", Default = true, Callback = setAntiAfk})
+end
+setAntiAfk(true)
+
+do
+	local Extras = Window:Tab("extras")
+	Extras:Section("quests + passes")
+	H.quests = Extras:Toggle({Name = "quests", Desc = "claims finished quests, pass tiers, bonus", Default = true, Callback = function(on) autoQuests = on end})
+	H.bossPass = Extras:Toggle({Name = "boss_pass", Desc = "claims boss pass tiers you reached", Default = true, Callback = function(on) autoBossPass = on end})
+	H.welcome = Extras:Toggle({Name = "welcome_back", Desc = "claims the welcome-back gift", Default = true, Callback = function(on) autoWelcome = on end})
+
+	Extras:Section("grading (grade machine)")
+	H.grade = Extras:Toggle({Name = "auto_grade", Desc = "best binder cards first, tokens first", Default = true, Callback = function(on) autoGrade = on end})
+	H.gradeCash = Extras:Toggle({Name = "grade_with_cash", Desc = "keeps rolling with cash after tokens", Default = true, Callback = function(on) gradeWithMoney = on end})
+	raritySlider(Extras, {Name = "grade_target", Desc = "roll until this grade (name below)", Min = 5, Max = 8, Step = 1, Default = 6,
+		Callback = function(v) gradeTarget = v end}, function(v)
+		local odds = ({[5] = "1.75x, ~9 rolls", [6] = "2.25x, ~30 rolls", [7] = "3x, ~286 rolls (sure at 250)", [8] = "5x, ~2000 rolls"})[v] or "?"
+		return ("  -> rolls until %s or better (%s a card)"):format(GRADE_NAMES[v] or "?", odds)
+	end)(gradeTarget)
+	Extras:Slider({Name = "grade_share", Desc = "% of your income cash rolls may use", Min = 5, Max = 100, Step = 5, Default = 50, Callback = function(v) gradeShare = v end})
+	Extras:Slider({Name = "max_spend", Desc = "% of cash one roll / chest may cost", Min = 1, Max = 25, Step = 1, Default = 2, Callback = function(v) maxSpend = v end})
+
+	Extras:Section("shops + collections")
+	H.trailEquip = Extras:Toggle({Name = "best_trail", Desc = "wears your best trail (treadmill speed)", Default = true, Callback = function(on) equipBestTrail = on end})
+	H.trailBuy = Extras:Toggle({Name = "buy_trails", Desc = "buys a better trail at <= 25% of your cash", Default = true, Callback = function(on) buyTrails = on end})
+	H.craft = Extras:Toggle({Name = "auto_craft", Desc = "crafts recipes, keeps copies they need", Default = true, Callback = function(on) autoCraft = on end})
+	H.girlsFree = Extras:Toggle({Name = "free_girl_cases", Desc = "opens the free girl cases", Default = true, Callback = function(on) freeGirlCases = on end})
+	H.girlsBuy = Extras:Toggle({Name = "buy_girl_chests", Desc = "buys chests within max_spend", Default = false, Callback = function(on) buyGirlChests = on end})
+
+	Extras:Section("events")
+	H.coins = Extras:Toggle({Name = "token_rain", Desc = "collects the rain coins (teleport mode)", Default = true, Callback = function(on) autoCoins = on end})
+	UI.extras = Extras:Label("extras: -")
+end
+
+H.stats = stats
+H.lastGrab = function() return lastGrab end
+-- one teleport grab of the best pack at or above `order` (pause auto_grab + treadmill first, or the loop moves you)
+H.grabOnce = function(order)
+	local saved = minRarity
+	minRarity = order or 1
+	local t = pickTarget()
+	minRarity = saved
+	if not t then return "no pack to grab" end
+	local ok, why = grabByTeleport(t)
+	return ("%s L%d: %s (%s)"):format(t.rarity, t.loc, tostring(ok), tostring(why))
+end
+H.debug = function()
+	local t = pickTarget()
+	return {
+		activity = activity, safeLoc = safeLocation(), walkSpeed = freeWalkSpeed,
+		target = t and (("%s L%d %s"):format(t.rarity, t.loc, t.model.Name)) or "none",
+		settings = ("grab=%s tp=%s minR=%d keepCards=%d keepPacks=%d sellBelow=%d"):format(tostring(autoGrab), tostring(teleportMode), minRarity, keepCardsFrom, keepPacks, sellPacksBelow),
+	}
+end
+
+local function locationAt(speed)
+	local best = 0
+	for i = 1, 40 do
+		local v = Config.Boss and Config.Boss.MinSpeed and Config.Boss.MinSpeed[i]
+		if not v then break end
+		if speed >= v then best = i end
+	end
+	return best
+end
+
+local function infoStep()
+	local money = tonumber(attr("Money")) or 0
+	local speed = tonumber(attr("Speed")) or 0
+	local folder = plotPacksFolder()
+	local onPlot, ready = 0, 0
+	if folder then
+		for _, pk in ipairs(folder:GetChildren()) do
+			onPlot += 1
+			if pk:GetAttribute("Ready") then ready += 1 end
+		end
+	end
+	UI.status.Text = "status: " .. activity
+	UI.money.Text = ("money: $%s · +$%s/s · binder %s/%s"):format(short(money), short(attr("IncomePerSecond")), tostring(attr("BinderCount") or "?"), tostring(6 + (attr("BinderLevel") or 1)))
+	local loc = locationAt(speed)
+	local nextMin = Config.Boss and Config.Boss.MinSpeed and Config.Boss.MinSpeed[loc + 1]
+	UI.speed.Text = ("speed: %s · walk %.0f · L%d%s"):format(short(speed), freeWalkSpeed, loc, nextMin and (" (L%d at %s)"):format(loc + 1, short(nextMin)) or "")
+	UI.packs.Text = ("packs: plot %d (%d ready) · inventory %d/%d · cards %d/%d"):format(onPlot, ready, attr("PacksCount") or 0, attr("InvPacksMax") or 125, attr("CardsCount") or 0, attr("InvCardsMax") or 250)
+	UI.session.Text = ("session: %d grabbed · %d opened · sold %d cards + %d packs for $%s · %d upgrades"):format(
+		stats.grabbed, stats.opened, stats.soldCards, stats.soldPacks, short(stats.soldFor), stats.upgrades)
+	local parts = {}
+	for _, kind in ipairs({"Binder", "Treadmill"}) do
+		local p = upgradePrice(kind)
+		table.insert(parts, ("%s %s"):format(kind:lower(), p and ("$" .. short(p)) or "max"))
+	end
+	UI.next.Text = "next: " .. table.concat(parts, " · ")
+	UI.extras.Text = ("extras: %d quests · %d grade rolls (%s tokens, $%s budget) · %d crafts · %d girl cases · %d coins · %d trails"):format(
+		stats.quests, stats.grades, tostring(attr("GradeTokens") or 0), short(gradeBudget), stats.crafts, stats.girls, stats.coins, stats.trails)
+	Window:SetStatus(("$%s · +$%s/s · %s spd · %d on plot"):format(short(money), short(attr("IncomePerSecond")), short(speed), onPlot))
+end
+
+-- brain: one thing at a time (grab, sell, upgrade, treadmill); chores: remote calls that need no moving
+task.spawn(function()
+	while alive do
+		E()
+		local ok, err = pcall(brainStep)
+		if not ok then report("brain", err) task.wait(1) end
+		task.wait(0.1)
+	end
+end)
+task.spawn(function()
+	while alive do
+		E()
+		local ok, err = pcall(choresStep)
+		if not ok then report("chores", err) end
+		task.wait(1)
+	end
+end)
+Window:Track(RunService.Heartbeat:Connect(function()
+	E()
+	local now = os.clock()
+	if now - (H._info or 0) >= 0.5 then
+		H._info = now
+		local ok, err = pcall(infoStep)
+		if not ok then report("info", err) end
+	end
+end))
+
+Window:Track(LocalPlayer.CharacterAdded:Connect(function()
+	activity = "respawned"
+end))
+
+Window:OnUnload(function()
+	alive = false
+	setAntiAfk(false)
+	local hum, root = humanoid(), rootPart()
+	if hum and root then hum:MoveTo(root.Position) end
+end)
+
+Window:Notify("card_hub loaded · " .. Phosphor.KeyName(Window.hideKey) .. " to hide", "ok", 5)
