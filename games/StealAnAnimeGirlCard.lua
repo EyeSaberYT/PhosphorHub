@@ -297,10 +297,26 @@ local function moveTo(pos, arrive, lookAt)
 	return walkTo(pos, arrive or 3, 40)
 end
 
--- onto your treadmill (on your plot, inside spawn, so it also delivers a carried pack).
+-- a station at the spawn (sell stall, grade machine, ...): where its prompt is
+local function stationPoint(name)
+	local ok, p = pcall(function()
+		local s = workspace.Map.Spawn.Stands:FindFirstChild(name)
+		return s and s:FindFirstChild("PromptPoint", true).Position
+	end)
+	return ok and p or nil
+end
+
+local gradingActive = false -- a card is being graded: "home" is the grade machine until it's done
+
+-- home: your treadmill, or the grade machine while grading (both inside spawn, so either one
+-- delivers a carried pack, and both are close enough to your plot to place and open packs).
 -- Teleporting home never waits for anything: not even when it's 8000 studs away.
 local function goHome()
 	local sp = standPoint()
+	if gradingActive then
+		local gp = stationPoint("GradeMachine")
+		if gp then sp = gp + Vector3.new(0, 0.5, 0) end
+	end
 	if not sp then
 		if teleportMode then teleport(Vector3.new(0, 3, -30), nil, true) else walkTo(Vector3.new(0, 3, -30), 3, 60) end
 		return
@@ -830,14 +846,6 @@ end
 
 ---------------------------------------------------------------- extras at the spawn stations
 
-local function stationPoint(name)
-	local ok, p = pcall(function()
-		local s = workspace.Map.Spawn.Stands:FindFirstChild(name)
-		return s and s:FindFirstChild("PromptPoint", true).Position
-	end)
-	return ok and p or nil
-end
-
 local function goNear(point)
 	local root = rootPart()
 	if not point or (root and (point - root.Position).Magnitude <= 8) then return end
@@ -879,17 +887,19 @@ local function gradeBudgetNow()
 	gradeBudgetAt = now
 	return gradeBudget
 end
-local function cashRollOk(price)
-	return price and price > 0 and price <= (tonumber(attr("Money")) or 0) * maxSpend / 100 and price <= gradeBudgetNow()
+-- can this card be graded with cash at all? (the per-roll cap, and a price the budget can ever reach)
+local function cashAffordable(price)
+	local income = tonumber(attr("IncomePerSecond")) or 0
+	return price and price > 0 and price <= (tonumber(attr("Money")) or 0) * maxSpend / 100 and price <= income * 600
 end
 
 local function gradePlan()
-	if not (autoGrade and GradeInfo) or os.clock() - lastGradeCheck < 3 then return nil end
+	if not (autoGrade and GradeInfo) then gradingActive = false return nil end
+	if os.clock() - lastGradeCheck < 3 then return nil end
 	lastGradeCheck = os.clock()
 	local okU, unlocked = G(GradeInfo.IsUnlocked, LocalPlayer)
-	if okU and unlocked == false then return nil end
+	if okU and unlocked == false then gradingActive = false return nil end
 	local tokens = tonumber(attr("GradeTokens")) or 0
-	local money = tonumber(attr("Money")) or 0
 	local d = state()
 	local list = {}
 	for uid, c in pairs(d.Cards or {}) do
@@ -901,36 +911,43 @@ local function gradePlan()
 	for _, e in ipairs(list) do
 		if gradeWithMoney then
 			local ok, price = G(GradeInfo.Price, e.card)
-			if cashRollOk(ok and tonumber(price)) then return e, tokens > 0 end
+			if cashAffordable(ok and tonumber(price)) then gradingActive = true return e, tokens > 0 end
 		end
-		if tokens > 0 and (GRADE_RANK[e.card.Grade or ""] or 0) < GRADE_RANK.B then return e, true end
+		if tokens > 0 and (GRADE_RANK[e.card.Grade or ""] or 0) < GRADE_RANK.B then gradingActive = true return e, true end
 	end
+	gradingActive = false
 	return nil
 end
 
--- returns true when the burst ended with rolls still to do (stay at the machine for the next one)
+-- grades at the machine and stays there: between cash rolls it waits right here for the budget.
+-- Every few seconds it hands the loop back (new packs, coins, a sale) and returns true = come back here;
+-- false = this card is done or can't go on (then home is the treadmill again).
 local function doGrading(target, useToken)
 	local point = stationPoint("GradeMachine")
 	goNear(point)
-	for burst = 1, 9 do -- a short burst, then the loop gets a turn (new packs may be up)
-		if burst == 9 then
-			lastGradeCheck = 0 -- more to do: plan again right away
-			return true
-		end
-		if not (alive and autoGrade) then return end
+	local started = os.clock()
+	while alive and autoGrade and os.clock() - started < 6 do
 		local price
-		if not useToken then -- a cash roll: it has to fit the per-roll cap and the income budget
+		if not useToken then -- a cash roll: within the per-roll cap, and paid from the income budget
 			local okP, p = G(GradeInfo.Price, target.card)
 			price = okP and tonumber(p)
-			if not cashRollOk(price) then return end
+			if not cashAffordable(price) then gradingActive = false return false end
+			if price > gradeBudgetNow() then
+				activity = ("grading %s: saving up $%s of $%s"):format(tostring(target.card.Id), short(gradeBudget), short(price))
+				task.wait(0.5)
+				E()
+				continue
+			end
 		end
+		activity = ("grading %s (%s)"):format(tostring(target.card.Id), useToken and "tokens" or "cash")
 		local ok, reason, grade = invoke("GradeCard", target.uid, useToken)
 		if ok then
 			stats.grades += 1
 			if price then gradeBudget -= price end
 			if (GRADE_RANK[grade or ""] or 0) >= gradeTarget then
 				Window:Notify(("graded %s to %s"):format(tostring(target.card.Id), tostring(grade)), "ok", 4)
-				return
+				lastGradeCheck = 0 -- the next card right away, still here
+				return true
 			end
 		elseif reason == "far" then
 			if point then teleport(point + Vector3.new(0, 0.5, 0), nil, true) end
@@ -939,18 +956,21 @@ local function doGrading(target, useToken)
 		else
 			if reason ~= "money" then report("grade", reason) end
 			lastGradeCheck = os.clock() + 20
-			return
+			gradingActive = false
+			return false
 		end
 		task.wait(0.75)
 		E()
 		local c = (state().Cards or {})[target.uid]
-		if not c or (tonumber(c.Slot) or 0) == 0 then return end -- it left the binder
+		if not c or (tonumber(c.Slot) or 0) == 0 then lastGradeCheck = 0 return true end -- it left the binder: pick another
 		target.card = c
 		if useToken and (tonumber(attr("GradeTokens")) or 0) <= 0 then
-			if not gradeWithMoney then return end
+			if not gradeWithMoney then gradingActive = false return false end
 			useToken = false
 		end
 	end
+	lastGradeCheck = 0 -- still at it: plan again right away and come straight back here
+	return true
 end
 
 -- trails multiply treadmill speed: wear the best one you own, buy a better one when it's cheap for you
