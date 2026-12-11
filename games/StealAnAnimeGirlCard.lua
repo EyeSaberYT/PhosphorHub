@@ -911,19 +911,41 @@ end
 -- So: best binder card first, roll until it reaches the target. Tokens alone are never spent on a card
 -- that already has B or better (a handful of rolls would most likely drop it); cash rolls keep going.
 local lastGradeCheck = 0
--- cash rolls come out of a budget that fills with grade_share % of your income (at most 10 min of it banked)
-local gradeBudget, gradeBudgetAt = 0, os.clock()
+-- cash rolls come out of a budget: grade_share % of the cash you have, plus that share of your income
+-- from then on, so the rest of your money is never touched and keeps growing. It's kept in a file, so a
+-- server hop neither resets it to nothing nor hands out the share of your cash a second time.
+local GRADE_BUDGET_FILE = "phosphor/cardhub_grade_budget.json"
+local gradeBudget, gradeBudgetAt = nil, os.clock()
+local function saveGradeBudget()
+	pcall(function()
+		writefile(GRADE_BUDGET_FILE, game:GetService("HttpService"):JSONEncode({budget = gradeBudget, at = os.time()}))
+	end)
+end
 local function gradeBudgetNow()
-	local now = os.clock()
 	local income = tonumber(attr("IncomePerSecond")) or 0
-	gradeBudget = math.min(gradeBudget + income * (now - gradeBudgetAt) * gradeShare / 100, income * 600)
+	local money = tonumber(attr("Money")) or 0
+	if not gradeBudget then
+		local ok, saved = pcall(function()
+			return game:GetService("HttpService"):JSONDecode(readfile(GRADE_BUDGET_FILE))
+		end)
+		if ok and type(saved) == "table" and tonumber(saved.budget) then
+			-- income kept coming in while we were away (a hop takes seconds; at most an hour counts)
+			local away = math.clamp(os.time() - (tonumber(saved.at) or os.time()), 0, 3600)
+			gradeBudget = tonumber(saved.budget) + income * away * gradeShare / 100
+		else
+			gradeBudget = money * gradeShare / 100 -- the first time: this share of the cash you have
+		end
+		gradeBudgetAt = os.clock()
+	end
+	local now = os.clock()
+	-- never more than the share of what you have now (spending elsewhere shrinks it too)
+	gradeBudget = math.min(gradeBudget + income * (now - gradeBudgetAt) * gradeShare / 100, money * gradeShare / 100)
 	gradeBudgetAt = now
 	return gradeBudget
 end
--- can this card be graded with cash at all? (the per-roll cap, and a price the budget can ever reach)
+-- can this card be graded with cash at all? (within the per-roll cap, and a price the budget can reach)
 local function cashAffordable(price)
-	local income = tonumber(attr("IncomePerSecond")) or 0
-	return price and price > 0 and price <= (tonumber(attr("Money")) or 0) * maxSpend / 100 and price <= income * 600
+	return price and price > 0 and price <= (tonumber(attr("Money")) or 0) * math.min(maxSpend, gradeShare) / 100
 end
 
 local function gradePlan()
@@ -985,7 +1007,10 @@ local function doGrading(target, useToken)
 		local ok, reason, grade = invoke("GradeCard", target.uid, useToken)
 		if ok then
 			stats.grades += 1
-			if price then gradeBudget -= price end
+			if price then
+				gradeBudget -= price
+				saveGradeBudget()
+			end
 			if (GRADE_RANK[grade or ""] or 0) >= gradeTarget then
 				Window:Notify(("graded %s to %s"):format(tostring(target.card.Id), tostring(grade)), "ok", 4)
 				lastGradeCheck = 0 -- the next card right away, still here
@@ -1626,7 +1651,7 @@ do
 		local odds = ({[5] = "1.75x, ~9 rolls", [6] = "2.25x, ~30 rolls", [7] = "3x, ~286 rolls (sure at 250)", [8] = "5x, ~2000 rolls"})[v] or "?"
 		return ("  -> rolls until %s or better (%s a card)"):format(GRADE_NAMES[v] or "?", odds)
 	end)(gradeTarget)
-	Extras:Slider({Name = "grade_share", Desc = "% of your income cash rolls may use", Min = 5, Max = 100, Step = 5, Default = 50, Callback = function(v) gradeShare = v end})
+	Extras:Slider({Name = "grade_share", Desc = "% of your cash + income grading may use", Min = 5, Max = 100, Step = 5, Default = 50, Callback = function(v) gradeShare = v end})
 	Extras:Slider({Name = "max_spend", Desc = "% of cash one roll / chest may cost", Min = 1, Max = 25, Step = 1, Default = 2, Callback = function(v) maxSpend = v end})
 
 	Extras:Section("shops + collections")
