@@ -30,8 +30,6 @@ local PathfindingService = game:GetService("PathfindingService")
 local VirtualUser = game:GetService("VirtualUser")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer
-local myId = LocalPlayer.UserId
-local myIdText = tostring(myId)
 
 -- game code we call can hand this thread back with lower permissions; put them back
 local function E() if setthreadidentity then pcall(setthreadidentity, 8) end end
@@ -54,18 +52,21 @@ local StateClient = req("StateClient")
 local Config = req("Config")
 local Cards = req("Cards")
 local PackPlacement = req("PackPlacement")
-local SellPrices = req("SellPrices")
-local WorldLayout = req("WorldLayout")
-local BossConfig = req("BossConfig")
 assert(StateClient and Config and Cards and PackPlacement, "[card hub] game modules not found - the game changed?")
 local Remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
--- the extras (each one optional: a missing module just switches that feature off)
-local QuestInfo = req("QuestInfo")
-local GradeInfo = req("GradeInfo")
-local CraftRecipes = req("CraftRecipes")
-local BossPassInfo = req("BossPassInfo")
-local TrailsInfo = req("Trails")
-local GirlCaseInfo = req("GirlCaseInfo")
+-- the extras (each one optional: a missing module just switches that feature off). They live in one
+-- table because the executor caps a script at 200 local variables and this one is close to it.
+local Md = {
+	SellPrices = req("SellPrices"),
+	WorldLayout = req("WorldLayout"),
+	BossConfig = req("BossConfig"),
+	QuestInfo = req("QuestInfo"),
+	GradeInfo = req("GradeInfo"),
+	CraftRecipes = req("CraftRecipes"),
+	BossPassInfo = req("BossPassInfo"),
+	TrailsInfo = req("Trails"),
+	GirlCaseInfo = req("GirlCaseInfo"),
+}
 
 -- call a game helper the way game scripts do: some of them require modules lazily, which fails at
 -- the executor's identity ("Cannot require a non-RobloxScript module from a RobloxScript")
@@ -348,7 +349,7 @@ local freeWalkSpeed = 16
 local function safeLocation()
 	local best = 0
 	for i = 1, 40 do
-		local loc = BossConfig and BossConfig.Locations and BossConfig.Locations[i]
+		local loc = Md.BossConfig and Md.BossConfig.Locations and Md.BossConfig.Locations[i]
 		if not loc then break end
 		local open = not (Cards.HiddenLocations and Cards.HiddenLocations[i])
 		if open and freeWalkSpeed >= (loc.base or math.huge) * (1 + bossMargin / 100) then best = i end
@@ -399,7 +400,7 @@ local function pickTarget()
 	for _, folder in ipairs(runtime:GetChildren()) do
 		for _, m in ipairs(folder:GetChildren()) do
 			local owner = m.Name:match("_(%d+)$")
-			local wanted = (owner == nil and grabShared) or (owner == myIdText and grabPersonal)
+			local wanted = (owner == nil and grabShared) or (owner == tostring(LocalPlayer.UserId) and grabPersonal)
 			if wanted and m:GetAttribute("Rarity") and packAvailable(m) and (skip[m] or 0) < now then
 				local loc = tonumber(m:GetAttribute("Loc")) or tonumber(m:GetAttribute("Location"))
 				local order = rarityOrder(m:GetAttribute("Rarity"))
@@ -539,7 +540,31 @@ end
 ---------------------------------------------------------------- plot: place, open, binder
 
 local recentSpots = {} -- spots we just placed on (the server adds the pack a moment later)
-local function freeSpot()
+local plotCapacity
+local Pk = {}
+function Pk.packSpots(existing)
+	local A, F = PackPlacement.Area, PackPlacement.Footprint
+	-- The server checks new packs against the ones already on the plot and stores positions as float32.
+	-- A grid exactly on the footprint+gap boundary therefore reads as "taken" for about half of its
+	-- neighbours (5.0 - 4.9999995 < 5.0), which used to stall the plot at roughly 56 of 89 packs.
+	-- A little extra gap is still far below the 4.6 x 6.1 footprint, so the full 9 x 10 grid still fits.
+	local gap = (PackPlacement.Gap or 0.4) + 0.15
+	local stepX, stepZ = F.X + gap, F.Y + gap
+	local startX, startZ = A.MinX + F.X / 2, A.MinDepth + F.Y / 2
+	local maxX, maxZ = A.MaxX - F.X / 2 + 1e-4, A.MaxDepth - F.Y / 2 + 1e-4
+	local spots = {}
+	for row = 0, math.floor((maxZ - startZ) / stepZ + 1e-6) do -- front rows first
+		local z = -(startZ + row * stepZ)
+		for col = 0, math.floor((maxX - startX) / stepX + 1e-6) do
+			local x = startX + col * stepX
+			local ok, valid = pcall(PackPlacement.Check, x, z, existing)
+			if ok and valid then table.insert(spots, {x, z}) end
+		end
+	end
+	return spots
+end
+
+function Pk.occupiedSpots()
 	local folder = plotPacksFolder()
 	if not folder then return nil end
 	local existing = {}
@@ -551,22 +576,21 @@ local function freeSpot()
 	for i = #recentSpots, 1, -1 do
 		if now - recentSpots[i].at > 3 then table.remove(recentSpots, i) else table.insert(existing, {X = recentSpots[i].X, Z = recentSpots[i].Z}) end
 	end
-	local A, F = PackPlacement.Area, PackPlacement.Footprint
-	local gap = PackPlacement.Gap or 0.4
-	local depth = A.MinDepth + F.Y / 2
-	while depth <= A.MaxDepth - F.Y / 2 + 1e-6 do -- front rows first
-		local x = A.MinX + F.X / 2
-		while x <= A.MaxX - F.X / 2 + 1e-6 do
-			local ok, valid = pcall(PackPlacement.Check, x, -depth, existing)
-			if ok and valid then return {x, -depth} end
-			x += F.X + gap
-		end
-		depth += F.Y + gap
-	end
-	return nil
+	return existing
 end
 
-local function placePacks()
+function Pk.capacity()
+	if not plotCapacity then plotCapacity = #Pk.packSpots({}) end
+	return plotCapacity
+end
+
+function Pk.freeSpots()
+	local existing = Pk.occupiedSpots()
+	if not existing then return 0 end
+	return #Pk.packSpots(existing)
+end
+
+function Pk.placePacks()
 	local d = state()
 	local list = {}
 	for uid, p in pairs(d.Packs or {}) do
@@ -577,17 +601,42 @@ local function placePacks()
 	end
 	if #list == 0 then return end
 	table.sort(list, function(a, b) return a.order > b.order end) -- best packs get the plot space
+	local existing = Pk.occupiedSpots()
+	if not existing then return end
+	local spots = Pk.packSpots(existing)
+	local scanned = false -- the fine scan is only paid for once the grid runs out
 	for _, e in ipairs(list) do
 		if not (alive and autoPlace) then return end
-		local spot = freeSpot()
-		if not spot then return end
 		if not nearPlot() then return end -- out grabbing: place when we're back
+		local spot = table.remove(spots, 1)
+		if not spot and not scanned then
+			scanned = true
+			-- Packs placed under an older layout can leave strips that no grid point fits into.
+			-- Look for any legal position, but not again until the plot changes or twenty seconds pass
+			-- (a full scan is a few thousand checks, not something to repeat every tick).
+			if recentSpots.scanCount ~= #existing or os.clock() - (recentSpots.scanAt or 0) >= 20 then
+				recentSpots.scanAt, recentSpots.scanCount = os.clock(), #existing
+				local A, F = PackPlacement.Area, PackPlacement.Footprint
+				local startX, startZ = A.MinX + F.X / 2, A.MinDepth + F.Y / 2
+				local maxX, maxZ = A.MaxX - F.X / 2, A.MaxDepth - F.Y / 2
+				for z = -startZ, -maxZ, -1 do
+					for x = startX, maxX, 1 do
+						local ok, valid = pcall(PackPlacement.Check, x, z, existing)
+						if ok and valid then spot = {x, z} break end
+					end
+					if spot then break end
+				end
+			end
+		end
+		if not spot then return end
 		local ok, reason = invoke("PlacePack", e.uid, spot[1], spot[2])
 		if ok then
 			stats.placed += 1
 			table.insert(recentSpots, {X = spot[1], Z = spot[2], at = os.clock()})
+			table.insert(existing, {X = spot[1], Z = spot[2]})
 		elseif reason == "taken" then
 			table.insert(recentSpots, {X = spot[1], Z = spot[2], at = os.clock()})
+			table.insert(existing, {X = spot[1], Z = spot[2]})
 		else
 			if reason ~= "far" then report("place", reason) end
 			return
@@ -602,7 +651,7 @@ local function openReady()
 	if not folder then return end
 	for _, pk in ipairs(folder:GetChildren()) do
 		if not (alive and autoOpen and nearPlot()) then return end
-		if pk:GetAttribute("Ready") == true and pk:GetAttribute("OwnerUserId") == myId and not pk:GetAttribute("Opening") then
+		if pk:GetAttribute("Ready") == true and pk:GetAttribute("OwnerUserId") == LocalPlayer.UserId and not pk:GetAttribute("Opening") then
 			local ok, reason = invoke("OpenPack", pk:GetAttribute("Uid") or pk.Name)
 			if ok then
 				stats.opened += 1
@@ -624,16 +673,17 @@ end
 ---------------------------------------------------------------- rewards + index
 
 local lastClaim = {}
-local function claimOnce(key, every, fn)
+local Rw = {}
+function Rw.claimOnce(key, every, fn)
 	if os.clock() - (lastClaim[key] or 0) < every then return end
 	lastClaim[key] = os.clock()
 	local ok = fn()
 	if ok then stats.claims += 1 end
 end
 
-local function claimRewards()
+function Rw.claimRewards()
 	if (attr("UnclaimedIndex") or 0) > 0 then
-		claimOnce("index", 3, function()
+		Rw.claimOnce("index", 3, function()
 			local d = state()
 			local any = false
 			for id in pairs(d.Index or {}) do
@@ -644,22 +694,22 @@ local function claimRewards()
 			return any
 		end)
 	end
-	if (attr("PlaytimeClaimable") or 0) > 0 then claimOnce("playtime", 5, function() return invoke("PlaytimeReward", "ClaimAll") end) end
-	if (attr("DailyClaimable") or 0) > 0 then claimOnce("daily", 5, function() return invoke("DailyReward", "ClaimAll") end) end
-	if (attr("SoloPassClaimable") or 0) > 0 then claimOnce("solo", 5, function() return invoke("SoloPass", "ClaimAll") end) end
-	if (tonumber(attr("WheelSpins")) or 0) >= 1 then claimOnce("wheel", 6, function() return invoke("Wheel", "Spin") end) end
+	if (attr("PlaytimeClaimable") or 0) > 0 then Rw.claimOnce("playtime", 5, function() return invoke("PlaytimeReward", "ClaimAll") end) end
+	if (attr("DailyClaimable") or 0) > 0 then Rw.claimOnce("daily", 5, function() return invoke("DailyReward", "ClaimAll") end) end
+	if (attr("SoloPassClaimable") or 0) > 0 then Rw.claimOnce("solo", 5, function() return invoke("SoloPass", "ClaimAll") end) end
+	if (tonumber(attr("WheelSpins")) or 0) >= 1 then Rw.claimOnce("wheel", 6, function() return invoke("Wheel", "Spin") end) end
 end
 
 -- quests: finished daily / weekly quests, then pass tiers and the bonus level
-local function claimQuests()
-	if not QuestInfo then return end
-	claimOnce("quests", 10, function()
+function Rw.claimQuests()
+	if not Md.QuestInfo then return end
+	Rw.claimOnce("quests", 10, function()
 		local q = state().Quests
 		if type(q) ~= "table" then return false end
 		local any = false
 		for _, kind in ipairs({"Daily", "Weekly"}) do
 			for i, entry in ipairs(q[kind] or {}) do
-				local ok, _, done, claimed = G(QuestInfo.EntryState, entry)
+				local ok, _, done, claimed = G(Md.QuestInfo.EntryState, entry)
 				if ok and done and not claimed and invoke("Quests", "Claim", kind, i) then
 					any = true
 					stats.quests += 1
@@ -667,23 +717,23 @@ local function claimQuests()
 			end
 		end
 		q = state().Quests or q
-		local okC, n = G(QuestInfo.ClaimableCount, q)
+		local okC, n = G(Md.QuestInfo.ClaimableCount, q)
 		if okC and (tonumber(n) or 0) > 0 and invoke("Quests", "ClaimAll") then any = true end
-		local okB, b = G(QuestInfo.BonusReady, q)
+		local okB, b = G(Md.QuestInfo.BonusReady, q)
 		if okB and (tonumber(b) or 0) > 0 and invoke("Quests", "ClaimBonus") then any = true end
 		return any
 	end)
 end
 
 -- boss pass tiers you've reached, and the welcome-back gift
-local function claimPasses()
-	if autoBossPass and BossPassInfo and (attr("BossPassClaimable") or 0) > 0 then
-		claimOnce("bosspass", 10, function()
+function Rw.claimPasses()
+	if autoBossPass and Md.BossPassInfo and (attr("BossPassClaimable") or 0) > 0 then
+		Rw.claimOnce("bosspass", 10, function()
 			local d = state()
 			local kills = tonumber(attr("BossKills")) or 0
 			local claimed = (d.BossPass and d.BossPass.Claimed) or {}
 			local any = false
-			for _, tier in ipairs(BossPassInfo.Tiers or {}) do
+			for _, tier in ipairs(Md.BossPassInfo.Tiers or {}) do
 				local need = type(tier) == "table" and tonumber(tier.Kills)
 				if need and need <= kills and not claimed[tostring(need)] and not claimed[need] then
 					if invoke("BossPass", "Claim", need) then any = true end
@@ -693,25 +743,25 @@ local function claimPasses()
 		end)
 	end
 	if autoWelcome and attr("WelcomeBackGift") == true then
-		claimOnce("welcome", 600, function() return invoke("ClaimWelcomeBack") end)
+		Rw.claimOnce("welcome", 600, function() return invoke("ClaimWelcomeBack") end)
 	end
 end
 
 -- how many copies of each card the craft recipes want (so selling leaves them alone)
-local craftNeedCache, craftNeedAt = {}, 0
-local function craftNeeds()
-	if os.clock() - craftNeedAt < 60 then return craftNeedCache end
-	craftNeedAt = os.clock()
+local Cf = {needCache = {}, needAt = 0, lastCheck = 0} -- one table instead of six locals (see the module comment)
+function Cf.needs()
+	if os.clock() - Cf.needAt < 60 then return Cf.needCache end
+	Cf.needAt = os.clock()
 	local need = {}
-	for _, col in ipairs((CraftRecipes and CraftRecipes.Collections) or {}) do
-		local okH, hidden = G(CraftRecipes.CollectionHidden, col.Id) -- it takes the collection's Id, not the table
+	for _, col in ipairs((Md.CraftRecipes and Md.CraftRecipes.Collections) or {}) do
+		local okH, hidden = G(Md.CraftRecipes.CollectionHidden, col.Id) -- it takes the collection's Id, not the table
 		if not (okH and hidden) then
 			for _, r in ipairs(col.List or {}) do
 				for id, n in pairs(r.Need or {}) do need[id] = math.max(need[id] or 0, tonumber(n) or 0) end
 			end
 		end
 	end
-	craftNeedCache = need
+	Cf.needCache = need
 	return need
 end
 
@@ -738,7 +788,7 @@ local function sellLists()
 	local cards, packs = {}, {}
 	if sellCards then
 		local favs = favoriteUids(d)
-		local keep = autoCraft and craftNeeds() or {} -- copies the recipes still want stay
+		local keep = autoCraft and Cf.needs() or {} -- copies the recipes still want stay
 		local kept = {}
 		local best = topCards and topCards().set or {} -- cards good enough for the binder once graded stay too
 		for uid, c in pairs(d.Cards or {}) do
@@ -756,7 +806,7 @@ local function sellLists()
 		local list = {}
 		for uid, p in pairs(d.Packs or {}) do
 			if type(p) == "table" then
-				local ok, price = pcall(SellPrices.Pack, p)
+				local ok, price = pcall(Md.SellPrices.Pack, p)
 				table.insert(list, {uid = tostring(uid), price = ok and tonumber(price) or 0, order = rarityOrder(p.Rarity)})
 			end
 		end
@@ -959,10 +1009,10 @@ local function cashAffordable(price)
 end
 
 local function gradePlan()
-	if not (autoGrade and GradeInfo) then gradingActive = false return nil end
+	if not (autoGrade and Md.GradeInfo) then gradingActive = false return nil end
 	if os.clock() - lastGradeCheck < 3 then return nil end
 	lastGradeCheck = os.clock()
-	local okU, unlocked = G(GradeInfo.IsUnlocked, LocalPlayer)
+	local okU, unlocked = G(Md.GradeInfo.IsUnlocked, LocalPlayer)
 	if okU and unlocked == false then gradingActive = false return nil end
 	local tokens = tonumber(attr("GradeTokens")) or 0
 	-- the cards that belong in the binder (best own value first, binder or inventory) still below the target;
@@ -977,7 +1027,7 @@ local function gradePlan()
 	end
 	for _, e in ipairs(list) do
 		if gradeWithMoney then
-			local ok, price = G(GradeInfo.Price, e.card)
+			local ok, price = G(Md.GradeInfo.Price, e.card)
 			if cashAffordable(ok and tonumber(price)) then gradingActive = true return e, tokens > 0 end
 		end
 		if tokens > 0 and (GRADE_RANK[e.card.Grade or ""] or 0) < GRADE_RANK.B then gradingActive = true return e, true end
@@ -1003,7 +1053,7 @@ local function doGrading(target, useToken)
 		end
 		local price
 		if not useToken then -- a cash roll: within the per-roll cap, and paid from the income budget
-			local okP, p = G(GradeInfo.Price, target.card)
+			local okP, p = G(Md.GradeInfo.Price, target.card)
 			price = okP and tonumber(p)
 			if not cashAffordable(price) then gradingActive = false return false end
 			if price > gradeBudgetNow() then
@@ -1053,27 +1103,27 @@ local function doGrading(target, useToken)
 end
 
 -- trails multiply treadmill speed: wear the best one you own, buy a better one when it's cheap for you
-local function trailEntries()
-	local src = TrailsInfo and (TrailsInfo.List or TrailsInfo.Trails or TrailsInfo) or {}
+local Tr = {lastCheck = 0}
+function Tr.entries()
+	local src = Md.TrailsInfo and (Md.TrailsInfo.List or Md.TrailsInfo.Trails or Md.TrailsInfo) or {}
 	local out = {}
 	for _, t in pairs(src) do
 		if type(t) == "table" and t.Id and tonumber(t.Mult) then table.insert(out, t) end
 	end
 	return out
 end
-local lastTrailCheck = 0
-local function trailPlan()
-	if not (equipBestTrail or buyTrails) or os.clock() - lastTrailCheck < 10 then return nil end
-	lastTrailCheck = os.clock()
+function Tr.plan()
+	if not (equipBestTrail or buyTrails) or os.clock() - Tr.lastCheck < 10 then return nil end
+	Tr.lastCheck = os.clock()
 	local owned = state().Trails or {}
 	local money = tonumber(attr("Money")) or 0
 	local bestOwned, bestMult = nil, 0
-	for _, t in ipairs(trailEntries()) do
+	for _, t in ipairs(Tr.entries()) do
 		if owned[t.Id] and t.Mult > bestMult then bestOwned, bestMult = t.Id, t.Mult end
 	end
 	if buyTrails then
 		local buy, buyMult
-		for _, t in ipairs(trailEntries()) do
+		for _, t in ipairs(Tr.entries()) do
 			local price = tonumber(t.Price or t.Cost)
 			if not owned[t.Id] and price and price <= money * 0.25 and t.Mult > bestMult and (not buyMult or t.Mult > buyMult) then
 				buy, buyMult = t.Id, t.Mult
@@ -1084,7 +1134,7 @@ local function trailPlan()
 	if equipBestTrail and bestOwned and attr("Trail") ~= bestOwned then return "Equip", bestOwned end
 	return nil
 end
-local function doTrail(action, id)
+function Tr.doTrail(action, id)
 	goNear(stationPoint("TrailShop"))
 	local ok, reason = invoke("TrailAction", action, id)
 	if ok and action == "Buy" then
@@ -1094,15 +1144,14 @@ local function doTrail(action, id)
 	end
 	if not ok and reason ~= "owned" then
 		report("trail", reason)
-		lastTrailCheck = os.clock() + 50
+		Tr.lastCheck = os.clock() + 50
 	end
 end
 
 -- crafting: when you hold every copy a recipe needs (binder, locked and favourite cards are never used)
-local lastCraftCheck = 0
-local function craftPlan()
-	if not (autoCraft and CraftRecipes and CraftRecipes.Collections) or os.clock() - lastCraftCheck < 20 then return nil end
-	lastCraftCheck = os.clock()
+function Cf.plan()
+	if not (autoCraft and Md.CraftRecipes and Md.CraftRecipes.Collections) or os.clock() - Cf.lastCheck < 20 then return nil end
+	Cf.lastCheck = os.clock()
 	local d = state()
 	local favs = favoriteUids(d)
 	local best = topCards().set -- cards that belong in the binder are never crafted away
@@ -1113,11 +1162,11 @@ local function craftPlan()
 			table.insert(free[c.Id], {uid = tostring(uid), v = variationMult(c.Variation)})
 		end
 	end
-	for _, col in ipairs(CraftRecipes.Collections) do
-		local okH, hidden = G(CraftRecipes.CollectionHidden, col.Id) -- it takes the collection's Id, not the table
+	for _, col in ipairs(Md.CraftRecipes.Collections) do
+		local okH, hidden = G(Md.CraftRecipes.CollectionHidden, col.Id) -- it takes the collection's Id, not the table
 		if not (okH and hidden) then
 			for _, r in ipairs(col.List or {}) do
-				local okR, rHidden = G(CraftRecipes.RecipeHidden, r)
+				local okR, rHidden = G(Md.CraftRecipes.RecipeHidden, r)
 				if not (okR and rHidden) and type(r.Need) == "table" and r.Index then
 					local ready = true
 					for id, n in pairs(r.Need) do
@@ -1153,39 +1202,38 @@ local function craftPlan()
 	end
 	return nil
 end
-local function doCraft(r, uids)
+function Cf.doCraft(r, uids)
 	goNear(stationPoint("CraftTable"))
 	local ok, reason, result = invoke("Craft", r.Index, uids)
 	if ok then
 		stats.crafts += 1
 		binderDirty = true
-		craftNeedAt = 0
+		Cf.needAt = 0
 		Window:Notify(("crafted %s"):format(tostring(type(result) == "table" and result.Id or r.Id)), "ok", 4)
 	else
 		report("craft " .. tostring(r.Id), reason)
-		lastCraftCheck = os.clock() + 120
+		Cf.lastCheck = os.clock() + 120
 	end
 end
 
 -- girl cases: free ones whenever the station has some for you; paid chests only if you allow it
-local girlKeyList
-local function girlKeys()
-	if girlKeyList then return girlKeyList end
-	girlKeyList = {}
-	for k, v in pairs((GirlCaseInfo and GirlCaseInfo.CaseByKey) or {}) do
-		table.insert(girlKeyList, {key = tostring(k), price = type(v) == "table" and tonumber(v.Price) or nil})
+local Gr = {keyList = nil, last = 0} -- (again: one table instead of five locals, see above)
+function Gr.keys()
+	if Gr.keyList then return Gr.keyList end
+	Gr.keyList = {}
+	for k, v in pairs((Md.GirlCaseInfo and Md.GirlCaseInfo.CaseByKey) or {}) do
+		table.insert(Gr.keyList, {key = tostring(k), price = type(v) == "table" and tonumber(v.Price) or nil})
 	end
-	table.sort(girlKeyList, function(a, b) return (a.price or 0) < (b.price or 0) end)
-	return girlKeyList
+	table.sort(Gr.keyList, function(a, b) return (a.price or 0) < (b.price or 0) end)
+	return Gr.keyList
 end
-local lastGirls = 0
-local function girlsDue()
-	return (freeGirlCases or buyGirlChests) and GirlCaseInfo ~= nil and os.clock() - lastGirls > 90
+function Gr.due()
+	return (freeGirlCases or buyGirlChests) and Md.GirlCaseInfo ~= nil and os.clock() - Gr.last > 90
 end
-local function doGirls()
-	lastGirls = os.clock()
+function Gr.doGirls()
+	Gr.last = os.clock()
 	goNear(stationPoint("GirlCaseStation"))
-	for _, c in ipairs(girlKeys()) do
+	for _, c in ipairs(Gr.keys()) do
 		if freeGirlCases then
 			for _ = 1, 10 do -- keep opening while the server hands out free ones
 				if not invoke("Girls", "OpenFree", c.key) then break end
@@ -1201,32 +1249,37 @@ end
 -- token rain: stand next to each coin and the game picks it up itself (within 7 studs) - but only once
 -- it has landed: the game's own script keeps every coin's state (wait -> fall -> ground -> pending) and
 -- only picks up "ground" coins, so going for a falling one is a wasted trip
-local coinSkip = setmetatable({}, {__mode = "k"})
-local coinTable, coinTableTried = nil, -math.huge -- TokenRainClient's own list: id -> {state, part, pos, ...}
-local function gameCoinTable()
-	if coinTable then return coinTable end
-	if os.clock() - coinTableTried < 30 then return nil end -- scanning memory is work: not every tick
-	coinTableTried = os.clock()
+-- (one table, not seven locals: the executor's 200-local cap - see the module comment above)
+local Cn = {
+	skip = setmetatable({}, {__mode = "k"}),
+	list = nil, -- TokenRainClient's own list: id -> {state, part, pos, ...}
+	listTried = -math.huge,
+	ray = RaycastParams.new(),
+}
+Cn.ray.FilterType = Enum.RaycastFilterType.Exclude
+
+function Cn.gameTable()
+	if Cn.list then return Cn.list end
+	if os.clock() - Cn.listTried < 30 then return nil end -- scanning memory is work: not every tick
+	Cn.listTried = os.clock()
 	for _, f in ipairs(getgc(false)) do
 		if type(f) == "function" and islclosure(f) and debug.info(f, "n") == "add"
 			and (debug.info(f, "s") or ""):find("TokenRainClient") then
 			local ok, t = pcall(debug.getupvalue, f, 1)
-			if ok and type(t) == "table" then coinTable = t break end
+			if ok and type(t) == "table" then Cn.list = t break end
 		end
 	end
 	E()
-	return coinTable
+	return Cn.list
 end
 
-local coinRay = RaycastParams.new()
-coinRay.FilterType = Enum.RaycastFilterType.Exclude
-local function coinParts()
+function Cn.parts()
 	local list, now = {}, os.clock()
-	local t = gameCoinTable()
+	local t = Cn.gameTable()
 	if t then
 		for _, rec in pairs(t) do
 			local part = type(rec) == "table" and rec.part
-			if rec.state == "ground" and part and part.Parent and (coinSkip[part] or 0) < now then table.insert(list, part) end
+			if rec.state == "ground" and part and part.Parent and (Cn.skip[part] or 0) < now then table.insert(list, part) end
 		end
 		return list
 	end
@@ -1234,17 +1287,18 @@ local function coinParts()
 	local folder = workspace:FindFirstChild("TokenRainCoins")
 	if not folder then return list end
 	local c = character()
-	coinRay.FilterDescendantsInstances = {folder, c}
+	Cn.ray.FilterDescendantsInstances = {folder, c}
 	for _, m in ipairs(folder:GetChildren()) do
 		local part = m:IsA("BasePart") and m or m:FindFirstChildWhichIsA("BasePart", true)
-		if part and part.Transparency < 1 and (coinSkip[part] or 0) < now then
-			local hit = workspace:Raycast(part.Position, Vector3.new(0, -6, 0), coinRay)
+		if part and part.Transparency < 1 and (Cn.skip[part] or 0) < now then
+			local hit = workspace:Raycast(part.Position, Vector3.new(0, -6, 0), Cn.ray)
 			if hit and part.Position.Y - hit.Position.Y <= 4 then table.insert(list, part) end
 		end
 	end
 	return list
 end
-local function doCoins(parts)
+
+function Cn.pick(parts)
 	local root = rootPart()
 	if not root then return end
 	table.sort(parts, function(a, b) return (a.Position - root.Position).Magnitude < (b.Position - root.Position).Magnitude end)
@@ -1256,7 +1310,7 @@ local function doCoins(parts)
 			if waitUntil(function() return not part.Parent or part.Transparency >= 1 end, 0.6) then
 				stats.coins += 1
 			else
-				coinSkip[part] = os.clock() + 15 -- not ours to pick (yet): leave it a while
+				Cn.skip[part] = os.clock() + 15 -- not ours to pick (yet): leave it a while
 			end
 		end
 	end
@@ -1270,8 +1324,8 @@ end
 -- front of you (any direction within 3.5 studs), at most 7 studs apart in height.
 
 local function inSpawn(pos)
-	if WorldLayout and WorldLayout.IsInSpawn then
-		local ok, res = pcall(WorldLayout.IsInSpawn, pos)
+	if Md.WorldLayout and Md.WorldLayout.IsInSpawn then
+		local ok, res = pcall(Md.WorldLayout.IsInSpawn, pos)
 		if ok then return res == true end
 	end
 	return pos.Z < 0 and pos.Z > -180 and math.abs(pos.X) < 250
@@ -1353,7 +1407,7 @@ local function doSteal(t)
 	end
 	local hit = false
 	local conn = Remotes.WeaponHit.OnClientEvent:Connect(function(attackerId, targetId)
-		if attackerId == myId and targetId == victim.UserId then hit = true end
+		if attackerId == LocalPlayer.UserId and targetId == victim.UserId then hit = true end
 	end)
 	local started, lastSwing, lastPos = os.clock(), 0, nil
 	local firstSwingAt = os.clock() + 0.15 -- the server has to see us next to them before the first swing lands
@@ -1450,10 +1504,10 @@ local function brainStep()
 
 	-- token rain coins don't last: next
 	if autoCoins and teleportMode then
-		local parts = coinParts()
+		local parts = Cn.parts()
 		if #parts > 0 then
 			activity = ("collecting %d rain coins"):format(#parts)
-			doCoins(parts)
+			Cn.pick(parts)
 			return
 		end
 	end
@@ -1496,23 +1550,23 @@ local function brainStep()
 
 	-- extras at the spawn stations (each a short visit, so new packs never wait long);
 	-- the quick ones first, grading last (it can go on for a long time)
-	local trailAction, trailId = trailPlan()
+	local trailAction, trailId = Tr.plan()
 	if trailAction then
 		activity = ("trail: %s %s"):format(trailAction:lower(), trailId)
-		doTrail(trailAction, trailId)
+		Tr.doTrail(trailAction, trailId)
 		goHome()
 		return
 	end
-	local recipe, uids = craftPlan()
+	local recipe, uids = Cf.plan()
 	if recipe then
 		activity = ("crafting %s"):format(tostring(recipe.Id))
-		doCraft(recipe, uids)
+		Cf.doCraft(recipe, uids)
 		goHome()
 		return
 	end
-	if girlsDue() then
+	if Gr.due() then
 		activity = "girl cases"
-		doGirls()
+		Gr.doGirls()
 		goHome()
 		return
 	end
@@ -1533,11 +1587,11 @@ end
 
 local function choresStep()
 	if autoOpen then openReady() end
-	if autoPlace then placePacks() end
+	if autoPlace then Pk.placePacks() end
 	if autoBinder then fillBinder() end
-	if autoRewards then claimRewards() end
-	if autoQuests then claimQuests() end
-	claimPasses()
+	if autoRewards then Rw.claimRewards() end
+	if autoQuests then Rw.claimQuests() end
+	Rw.claimPasses()
 end
 
 ---------------------------------------------------------------- UI
@@ -1694,6 +1748,8 @@ H.debug = function()
 	return {
 		activity = activity, safeLoc = safeLocation(), walkSpeed = freeWalkSpeed,
 		target = t and (("%s L%d %s"):format(t.rarity, t.loc, t.model.Name)) or "none",
+		plotPacks = #(plotPacksFolder() and plotPacksFolder():GetChildren() or {}),
+		plotCapacity = Pk.capacity(), plotFree = Pk.freeSpots(),
 		settings = ("grab=%s tp=%s minR=%d keepCards=%d keepPacks=%d sellBelow=%d"):format(tostring(autoGrab), tostring(teleportMode), minRarity, keepCardsFrom, keepPacks, sellPacksBelow),
 	}
 end
@@ -1724,7 +1780,7 @@ local function infoStep()
 	local loc = locationAt(speed)
 	local nextMin = Config.Boss and Config.Boss.MinSpeed and Config.Boss.MinSpeed[loc + 1]
 	UI.speed.Text = ("speed: %s · walk %.0f · L%d%s"):format(short(speed), freeWalkSpeed, loc, nextMin and (" (L%d at %s)"):format(loc + 1, short(nextMin)) or "")
-	UI.packs.Text = ("packs: plot %d (%d ready) · inventory %d/%d · cards %d/%d"):format(onPlot, ready, attr("PacksCount") or 0, attr("InvPacksMax") or 125, attr("CardsCount") or 0, attr("InvCardsMax") or 250)
+	UI.packs.Text = ("packs: plot %d/%d (%d free, %d ready) · inventory %d/%d · cards %d/%d"):format(onPlot, Pk.capacity(), Pk.freeSpots(), ready, attr("PacksCount") or 0, attr("InvPacksMax") or 125, attr("CardsCount") or 0, attr("InvCardsMax") or 250)
 	UI.session.Text = ("session: %d grabbed · %d stolen (%d hits / %d tries) · %d opened · sold %d cards + %d packs for $%s · %d upgrades"):format(
 		stats.grabbed, stats.steals, stats.hits, stats.stealTries, stats.opened, stats.soldCards, stats.soldPacks, short(stats.soldFor), stats.upgrades)
 	local parts = {}
