@@ -747,22 +747,28 @@ function Rw.claimPasses()
 	end
 end
 
--- how many copies of each card the craft recipes want (so selling leaves them alone)
-local Cf = {needCache = {}, needAt = 0, lastCheck = 0} -- one table instead of six locals (see the module comment)
+-- how many copies of each card the craft recipes want (so selling leaves them alone). Counted over every
+-- visible recipe once, which is every copy a full round of crafting would eat - so selling never takes one.
+-- The Main ids matter as well: a recipe uses your best copy of its main, so those copies are kept too.
+local Cf = {needCache = {}, mainCache = {}, needAt = 0, lastCheck = 0} -- one table instead of six locals (see the module comment)
 function Cf.needs()
-	if os.clock() - Cf.needAt < 60 then return Cf.needCache end
+	if os.clock() - Cf.needAt < 60 then return Cf.needCache, Cf.mainCache end
 	Cf.needAt = os.clock()
-	local need = {}
+	local need, mains = {}, {}
 	for _, col in ipairs((Md.CraftRecipes and Md.CraftRecipes.Collections) or {}) do
 		local okH, hidden = G(Md.CraftRecipes.CollectionHidden, col.Id) -- it takes the collection's Id, not the table
 		if not (okH and hidden) then
 			for _, r in ipairs(col.List or {}) do
-				for id, n in pairs(r.Need or {}) do need[id] = math.max(need[id] or 0, tonumber(n) or 0) end
+				local okR, rHidden = G(Md.CraftRecipes.RecipeHidden, r)
+				if not (okR and rHidden) and type(r.Need) == "table" and r.Index then -- the same ones the craft loops over
+					if r.Main then mains[r.Main] = true end
+					for id, n in pairs(r.Need) do need[id] = (need[id] or 0) + (tonumber(n) or 0) end
+				end
 			end
 		end
 	end
-	Cf.needCache = need
-	return need
+	Cf.needCache, Cf.mainCache = need, mains
+	return need, mains
 end
 
 ---------------------------------------------------------------- selling
@@ -783,24 +789,60 @@ local function cardRarityOrder(card)
 	return def and rarityOrder(def.Rarity) or 0
 end
 
+-- (kept up here too: selling picks which copy of a recipe's main to keep by its variation)
+local function variationMult(v)
+	local info = v and Cards.Variations and Cards.Variations[v]
+	return info and tonumber(info.Income) or 1
+end
+
 local function sellLists()
 	local d = state()
 	local cards, packs = {}, {}
 	if sellCards then
 		local favs = favoriteUids(d)
-		local keep = autoCraft and Cf.needs() or {} -- copies the recipes still want stay
-		local kept = {}
+		local keep, mains = Cf.needs() -- copies the recipes want: kept whether auto_craft is on or off
 		local best = topCards and topCards().set or {} -- cards good enough for the binder once graded stay too
+		local groups = {}
 		for uid, c in pairs(d.Cards or {}) do
 			if type(c) == "table" and (tonumber(c.Slot) or 0) == 0 and not c.Locked and not favs[uid] and not best[tostring(uid)] then
-				local unclaimed = d.Index and d.Index[c.Id] and not (d.IndexClaimed and d.IndexClaimed[c.Id])
-				if (kept[c.Id] or 0) < (keep[c.Id] or 0) then
-					kept[c.Id] = (kept[c.Id] or 0) + 1
-				elseif not unclaimed and cardRarityOrder(c) < keepCardsFrom then
-					table.insert(cards, tostring(uid))
-				end
+				local okP, price = pcall(Md.SellPrices.Card, c)
+				groups[c.Id] = groups[c.Id] or {}
+				table.insert(groups[c.Id], {
+					uid = tostring(uid),
+					mult = variationMult(c.Variation),
+					price = (okP and tonumber(price)) or 0,
+					order = cardRarityOrder(c),
+					unclaimed = (d.Index and d.Index[c.Id] and not (d.IndexClaimed and d.IndexClaimed[c.Id])) or false,
+				})
 			end
 		end
+		local sell = {}
+		for id, list in pairs(groups) do
+			local quota = keep[id] or 0
+			if quota > 0 then
+				-- keep the copy a craft would use: the best variation for a recipe's main (it decides the
+				-- result), then the cheapest copies for the rest of the quota - the costly copies stay sellable
+				if mains[id] then
+					local top = list[1]
+					for _, e in ipairs(list) do
+						if e.mult > top.mult or (e.mult == top.mult and e.price > top.price) then top = e end
+					end
+					top.stay = true
+					quota -= 1
+				end
+				table.sort(list, function(a, b) return a.price < b.price end)
+				local kept = 0
+				for _, e in ipairs(list) do
+					if kept >= quota then break end
+					if not e.stay then e.stay = true kept += 1 end
+				end
+			end
+			for _, e in ipairs(list) do
+				if not e.stay and not e.unclaimed and e.order < keepCardsFrom then table.insert(sell, e) end
+			end
+		end
+		table.sort(sell, function(a, b) return a.price > b.price end) -- the valuable surplus goes first
+		for _, e in ipairs(sell) do table.insert(cards, e.uid) end
 	end
 	if sellPacks then
 		local list = {}
@@ -923,10 +965,6 @@ end
 
 local GRADE_RANK = {F = 1, E = 2, D = 3, C = 4, B = 5, A = 6, S = 7, SS = 8}
 local GRADE_NAMES = {"F", "E", "D", "C", "B", "A", "S", "SS"}
-local function variationMult(v)
-	local info = v and Cards.Variations and Cards.Variations[v]
-	return info and tonumber(info.Income) or 1
-end
 local function gradeMult(g)
 	local m = g and Cards.Grades and Cards.Grades[g]
 	if type(m) == "table" then m = m.Income or m.Mult end
@@ -1653,7 +1691,7 @@ do
 	H.binder = Farm:Toggle({Name = "auto_binder", Desc = "best cards into the binder", Default = true, Callback = function(on) autoBinder = on end})
 
 	Farm:Section("selling")
-	H.sellCards = Farm:Toggle({Name = "sell_cards", Desc = "cards that aren't in the binder", Default = true, Callback = function(on) sellCards = on end})
+	H.sellCards = Farm:Toggle({Name = "sell_cards", Desc = "spares the binder and the craft recipes don't want", Default = true, Callback = function(on) sellCards = on end})
 	raritySlider(Farm, {Name = "keep_cards_from", Desc = "never sell cards this rare (name below)", Min = 2, Max = 13, Step = 1, Default = 8,
 		Callback = function(v) keepCardsFrom = v end}, function(v)
 		return ("  -> keeps %s cards and rarer, sells the rest"):format(rarityName(v))
@@ -1721,7 +1759,7 @@ do
 	Extras:Section("shops + collections")
 	H.trailEquip = Extras:Toggle({Name = "best_trail", Desc = "wears your best trail (treadmill speed)", Default = true, Callback = function(on) equipBestTrail = on end})
 	H.trailBuy = Extras:Toggle({Name = "buy_trails", Desc = "buys a better trail at <= 25% of your cash", Default = true, Callback = function(on) buyTrails = on end})
-	H.craft = Extras:Toggle({Name = "auto_craft", Desc = "crafts recipes, keeps copies they need", Default = true, Callback = function(on) autoCraft = on end})
+	H.craft = Extras:Toggle({Name = "auto_craft", Desc = "crafts recipes once you hold every copy (selling leaves those copies alone either way)", Default = true, Callback = function(on) autoCraft = on end})
 	H.girlsFree = Extras:Toggle({Name = "free_girl_cases", Desc = "opens the free girl cases", Default = true, Callback = function(on) freeGirlCases = on end})
 	H.girlsBuy = Extras:Toggle({Name = "buy_girl_chests", Desc = "buys chests within max_spend", Default = false, Callback = function(on) buyGirlChests = on end})
 
@@ -1733,6 +1771,8 @@ end
 H.stats = stats
 H.lastGrab = function() return lastGrab end
 H.stealLog = function() return stealLog end
+H.sellPlan = sellLists -- what the next sale would take (cards, packs); needs = copies the recipes keep
+H.craftNeeds = Cf.needs
 -- one teleport grab of the best pack at or above `order` (pause auto_grab + treadmill first, or the loop moves you)
 H.grabOnce = function(order)
 	local saved = minRarity
