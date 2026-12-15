@@ -87,7 +87,8 @@ local function req(inst)
 end
 do
 	local Client, Util, Types = Library.Client, Library:FindFirstChild("Util"), Library:FindFirstChild("Types")
-	for _, name in ipairs({"Save", "Network", "ZoneCmds", "MapCmds", "TeleportMapCmds", "RebirthCmds", "EggCmds", "HatchingCmds",
+	for _, name in ipairs({"Save", "Network", "ZoneCmds", "MapCmds", "TeleportMapCmds", "AutoFarmCmds", "BoostCmds", "DaycareCmds",
+		"ConsumableCmds", "EventPassCmds", "AchievementCmds", "LootableCmds", "RebirthCmds", "EggCmds", "HatchingCmds",
 		"PetCmds", "PotionCmds", "FruitCmds", "CurrencyCmds", "UpgradeCmds", "EnchantCmds", "LoginStreakCmds", "InstancingCmds",
 		"TradingPlazaCmds", "FFlags", "MasteryCmds", "FlexibleFlagCmds", "RankCmds", "HoverboardCmds", "MachineCmds"}) do
 		M[name] = req(Client:FindFirstChild(name))
@@ -151,6 +152,7 @@ end
 local alive = true
 local S = {
 	bestArea = true, collect = true, -- farming
+	autoFarm = true, -- use the game's own AutoFarm command when the current build makes it free
 	zones = true, rebirth = true, -- progress
 	hatch = true, hatchShare = 50, equipBest = true, -- hatching: % of your coins + income eggs may use
 	potions = true, potionMaxTier = 10, fruits = true, rewards = true,
@@ -170,6 +172,24 @@ local function report(name, err)
 	if not reported[key] then
 		reported[key] = true
 		warn("[ps99 hub] " .. name .. ": " .. tostring(err))
+	end
+end
+
+local function freeAutoFarm()
+	local I = M.InstancingCmds
+	local cfg = I and V(I.Get)
+	return type(cfg) == "table" and type(cfg.config) == "table" and cfg.config.FreeAutoFarm == true
+end
+
+local function autoFarmStep()
+	if not S.autoFarm or not M.AutoFarmCmds then return end
+	if not freeAutoFarm() then
+		info.autoFarm = "gamepass/locked in this build"
+		return
+	end
+	info.autoFarm = "game command enabled"
+	if V(M.AutoFarmCmds.IsEnabled) ~= true then
+		G(M.AutoFarmCmds.Enable)
 	end
 end
 
@@ -1290,6 +1310,7 @@ local function choresStep()
 	if pausedReason() then return end
 	local d = save()
 	if not d then return end
+	autoFarmStep()
 	trackIncome(d)
 	zoneStep()
 	rebirthStep(d)
@@ -1319,6 +1340,10 @@ do
 	local Farm = Window:Tab("farm")
 	Farm:Section("farming")
 	H.bestArea = Farm:Toggle({Name = "best_area", Desc = "stands in your best area (your pets farm it)", Default = true, Callback = function(on) S.bestArea = on end})
+	H.autoFarm = Farm:Toggle({Name = "game_auto_farm", Desc = "uses the current build's own AutoFarm command when free", Default = true, Callback = function(on)
+		S.autoFarm = on
+		if not on and M.AutoFarmCmds and V(M.AutoFarmCmds.IsEnabled) == true then G(M.AutoFarmCmds.Disable) end
+	end})
 	H.instantOrbs = Farm:Toggle({Name = "instant_orbs", Desc = "picks up every orb as it spawns (Super Magnet style, riskier)", Default = false, Callback = function(on) S.instantOrbs = on end})
 	H.magnet = Farm:Toggle({Name = "magnet_flags", Desc = "keeps a Magnet Flag up: it collects every orb", Default = true, Callback = function(on) S.magnet = on end})
 	H.collect = Farm:Toggle({Name = "collect_orbs", Desc = "walks to orbs out of reach (when no magnet is up)", Default = true, Callback = function(on) S.collect = on end})
@@ -1331,6 +1356,22 @@ do
 	UI.area = Farm:Label("area: -")
 	UI.orbs = Farm:Label("orbs: -")
 	UI.session = Farm:Label("session: -")
+end
+
+do
+	local Teleports = Window:Tab("teleport")
+	Teleports:Section("worlds (game teleport)")
+	local worldNames = {"main_world", "tech_world", "trading_world", "doodle_world"}
+	for i, name in ipairs(worldNames) do
+		local worldNumber = i
+		Teleports:Button({Name = "teleport_" .. name, Desc = "uses TeleportMapCmds.TeleportWorlds(" .. tostring(worldNumber) .. ")", Callback = function()
+			local T = M.TeleportMapCmds
+			if T and type(T.TeleportWorlds) == "function" then
+				G(T.TeleportWorlds, worldNumber)
+			end
+		end})
+	end
+	Teleports:Label("Area and machine teleports use the game's current teleport map and unlock checks.")
 end
 
 do
@@ -1466,6 +1507,7 @@ function H.debug()
 		range = range, super = super, stray = farm.part and #strayOrbs(farm.part, range) or -1,
 		magnetLeft = info.magnetLeft, magnets = info.magnets, quests = info.quests, afk = afk.applied,
 		machines = info.machines, machineNote = info.machineNote,
+		autoFarm = info.autoFarm,
 	}
 end
 
@@ -1560,6 +1602,9 @@ Window:OnUnload(function()
 	alive = false
 	setAntiAfk(false)
 	applyAfk() -- rendering and your fps cap back
+	if M.AutoFarmCmds and V(M.AutoFarmCmds.IsEnabled) == true then
+		G(M.AutoFarmCmds.Disable)
+	end
 
 	if V(M.HatchingCmds.IsHatching) then G(M.HatchingCmds.StopHatching) end
 	local hum, root = humanoid(), rootPart()
