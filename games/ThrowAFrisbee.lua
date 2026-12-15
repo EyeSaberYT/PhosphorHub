@@ -31,6 +31,9 @@ local LocalPlayer = Players.LocalPlayer
 local function E() if setthreadidentity then pcall(setthreadidentity, 8) end end
 E()
 
+local prevHub = getgenv().__frisbeehub
+if type(prevHub) == "table" and type(prevHub.stop) == "function" then pcall(prevHub.stop) end
+
 ---------------------------------------------------------------- game modules
 
 local Shared = ReplicatedStorage:WaitForChild("Shared", 15)
@@ -112,6 +115,7 @@ local walkSpeedValue = 40
 local stats = {clicks = 0, boosts = 0, rebirths = 0}
 local lastClick, lastBoost, lastRebirthTry = 0, 0, 0
 local lastRebirthOk = 0
+local lastBoostUntil = 0
 
 local function isTraining()
 	return attr("Training") == true
@@ -155,17 +159,42 @@ local function doTrainClick()
 	if ok then stats.clicks += 1 end
 end
 
+local function boostUntil()
+	return tonumber(attr("TrainBoostUntil")) or 0
+end
+
+lastBoostUntil = boostUntil()
+
+local function boostRemaining()
+	return math.max(0, boostUntil() - workspace:GetServerTimeNow())
+end
+
+-- the game's x2 popup is PlayerGui.MainUI.TrainBoost (a NavyKit button with an x2 label)
+local function boostPopupVisible()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local main = pg and pg:FindFirstChild("MainUI")
+	if not main then return false end
+	for _, v in ipairs(main:GetDescendants()) do
+		if v:IsA("GuiButton") and v.Name == "TrainBoost" and v.Visible then return true end
+	end
+	return false
+end
+
 local function doTrainBoost()
 	if not autoTrainBoost or not isTraining() then return end
+	if boostRemaining() > 0.25 then return end -- already doubled; don't waste the window
+
 	local now = os.clock()
 	local every = 8
 	if Configuration and Configuration.TrainBoost and tonumber(Configuration.TrainBoost.Every) then
 		every = tonumber(Configuration.TrainBoost.Every)
 	end
-	if now - lastBoost < (every + 0.5) then return end
+
+	local popup = boostPopupVisible()
+	if not popup and now - lastBoost < (every + 0.5) then return end -- fallback if the UI was missed
 	lastBoost = now
-	local ok = fireBridge("TrainBoost")
-	if ok then stats.boosts += 1 end
+
+	fireBridge("TrainBoost")
 end
 
 local function doRebirth()
@@ -215,6 +244,18 @@ local function setAntiAfk(on)
 	end
 end
 
+local function stopHub()
+	alive = false
+	setAntiAfk(false)
+end
+
+getgenv().__frisbeehub = {
+	stats = stats,
+	stop = stopHub,
+	boostRemaining = boostRemaining,
+	boostPopupVisible = boostPopupVisible,
+}
+
 RunService.Heartbeat:Connect(function()
 	if not alive then return end
 	if walkSpeedEnabled then
@@ -248,7 +289,7 @@ local TabPlayer = Window:Tab("player")
 
 TabFarm:Section("training")
 TabFarm:Toggle({Name = "auto_train_click", Desc = "spams TrainClick while training (~7/sec)", Default = true, Callback = function(v) autoTrainClick = v end})
-TabFarm:Toggle({Name = "auto_train_boost", Desc = "fires TrainBoost on cooldown while training", Default = true, Callback = function(v) autoTrainBoost = v end})
+TabFarm:Toggle({Name = "auto_train_boost", Desc = "grabs the x2 boost popup the moment it appears (with cooldown fallback)", Default = true, Callback = function(v) autoTrainBoost = v end})
 TabFarm:Toggle({Name = "auto_equip_train", Desc = "equips the Train tool when idle", Default = false, Callback = function(v)
 	autoEquipTrain = v
 	if not v then unequipTrainTool() end
@@ -278,6 +319,7 @@ TabFarm:Section("stats")
 local lblStrength = TabFarm:Label("strength: ...")
 local lblWorld = TabFarm:Label("world: ...")
 local lblTraining = TabFarm:Label("training: ...")
+local lblBoost = TabFarm:Label("x2 boost: off | popup: false")
 local lblStats = TabFarm:Label("clicks: 0 | boosts: 0 | rebirths: 0")
 
 TabWorld:Section("travel")
@@ -309,8 +351,7 @@ TabPlayer:Button({Name = "rejoin", Desc = "rejoin this server", Callback = funct
 	pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end)
 end})
 TabPlayer:Button({Name = "unload", Desc = "stop the hub", Callback = function()
-	alive = false
-	setAntiAfk(false)
+	stopHub()
 	pcall(function() Window:Destroy() end)
 end})
 
@@ -357,6 +398,11 @@ task.spawn(function()
 			lblStrength.Text = "strength: " .. short(currentStrength()) .. " | rebirths: " .. tostring(attr("Rebirths") or 0)
 			lblWorld.Text = "world: " .. tostring(currentWorld()) .. " | best throw: " .. tostring(attr("WorldBest") or 0) .. "m"
 			lblTraining.Text = "training: " .. tostring(isTraining()) .. " | autoThrow: " .. tostring(attr("AutoThrow")) .. " | autoTrain: " .. tostring(attr("AutoTrain"))
+			local bUntil = boostUntil()
+			if bUntil > lastBoostUntil then stats.boosts += 1 end
+			lastBoostUntil = bUntil
+			local rem = boostRemaining()
+			lblBoost.Text = "x2 boost: " .. (rem > 0 and string.format("%.1fs", rem) or "off") .. " | popup: " .. tostring(boostPopupVisible())
 			lblStats.Text = "clicks: " .. tostring(stats.clicks) .. " | boosts: " .. tostring(stats.boosts) .. " | rebirths: " .. tostring(stats.rebirths)
 			worldLabel.Text = "current: " .. tostring(currentWorld())
 			Window:SetStatus("str " .. short(currentStrength()) .. " | " .. tostring(currentWorld()))
