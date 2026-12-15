@@ -25,6 +25,7 @@ local Phosphor = loadPhosphor()
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local VirtualUser = game:GetService("VirtualUser")
+local VirtualInputManager = game:GetService("VirtualInputManager")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
 local LocalPlayer = Players.LocalPlayer
@@ -133,6 +134,10 @@ local autoWorldTravel = false
 local antiAfk = true
 local walkSpeedEnabled = false
 local walkSpeedValue = 40
+local throwBatchTarget = 100
+local throwBatchDone = 0
+local throwBatchRunning = false
+local throwBatchStop = false
 
 local stats = {
 	clicks = 0, boosts = 0, rebirths = 0,
@@ -335,6 +340,62 @@ local function doTrainClick()
 	lastClick = now
 	local ok = fireBridge("TrainClick")
 	if ok then stats.clicks += 1 end
+end
+
+-- Uses the game's own Throw button so ThrowController performs its normal
+-- charge/release flow. Direct Bridge.ThrowHold/ThrowRelease calls are rejected
+-- because the controller must own the client-side throw state.
+local function throwButton()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local main = pg and pg:FindFirstChild("MainUI")
+	local pad = main and main:FindFirstChild("ThrowPad")
+	local button = pad and pad:FindFirstChild("Throw")
+	if button and button:IsA("GuiButton") and button.Visible and button.Active then
+		return button
+	end
+end
+
+local function startThrowBatch()
+	if throwBatchRunning then return end
+	local button = throwButton()
+	if not button then
+		notify("Walk to a throw zone first.", "warn", 4)
+		return
+	end
+	throwBatchDone = 0
+	throwBatchStop = false
+	throwBatchRunning = true
+	notify("Starting " .. tostring(throwBatchTarget) .. " throws.", "info", 3)
+	task.spawn(function()
+		while alive and not throwBatchStop and throwBatchDone < throwBatchTarget do
+			local b = throwButton()
+			if not b then
+				notify("Batch stopped: throw button unavailable.", "warn", 4)
+				break
+			end
+			local p, s = b.AbsolutePosition, b.AbsoluteSize
+			local x, y = p.X + s.X / 2, p.Y + s.Y / 2
+			local ok = pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+				task.wait(1.0)
+				VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+			end)
+			if not ok then break end
+			throwBatchDone += 1
+			stats.throws = (stats.throws or 0) + 1
+			task.wait(1.35)
+		end
+		throwBatchRunning = false
+		if throwBatchStop then
+			notify("Throw batch stopped at " .. tostring(throwBatchDone) .. ".", "warn", 3)
+		elseif throwBatchDone >= throwBatchTarget then
+			notify("Throw batch complete: " .. tostring(throwBatchDone) .. ".", "ok", 4)
+		end
+	end)
+end
+
+local function stopThrowBatch()
+	throwBatchStop = true
 end
 
 local function boostUntil()
@@ -679,6 +740,13 @@ local lblWorld = TabFarm:Label("world: ...")
 local lblTraining = TabFarm:Label("training: ...")
 local lblBoost = TabFarm:Label("x2 boost: off | popup: false")
 local lblStats = TabFarm:Label("clicks: 0 | boosts: 0 | rebirths: 0")
+TabFarm:Section("throw batches")
+TabFarm:Slider({Name = "throw_count", Desc = "throws in the next batch", Min = 1, Max = 500, Default = 100, Step = 1, Callback = function(v)
+	throwBatchTarget = math.floor(v)
+end})
+TabFarm:Button({Name = "start_throw_batch", Hint = "100 throws", Callback = startThrowBatch})
+TabFarm:Button({Name = "stop_throw_batch", Hint = "stop safely", Callback = stopThrowBatch})
+local lblThrows = TabFarm:Label("batch: idle | 0/100")
 
 local TabAuto = Window:Tab("auto")
 
@@ -791,6 +859,7 @@ task.spawn(function()
 			local rem = boostRemaining()
 			lblBoost.Text = "x2 boost: " .. (rem > 0 and string.format("%.1fs", rem) or "off") .. " | popup: " .. tostring(boostPopupVisible())
 			lblStats.Text = "clicks: " .. tostring(stats.clicks) .. " | boosts: " .. tostring(stats.boosts) .. " | rebirths: " .. tostring(stats.rebirths)
+			lblThrows.Text = "batch: " .. (throwBatchRunning and "running" or "idle") .. " | " .. tostring(throwBatchDone) .. "/" .. tostring(throwBatchTarget)
 			lblPlan.Text = "next: " .. planText()
 			lblCounts.Text = "gear " .. tostring(stats.gear) .. " | arms " .. tostring(stats.arms) .. " | discs " .. tostring(stats.frisbees) .. " | trails " .. tostring(stats.trails)
 			lblProgress.Text = "eggs " .. tostring(stats.eggs) .. " | pets " .. tostring(stats.pets) .. " | cases " .. tostring(stats.cases) .. " | quests " .. tostring(stats.quests) .. " | index " .. tostring(stats.index) .. " | event " .. tostring(stats.event)
