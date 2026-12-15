@@ -1,6 +1,7 @@
 --!nocheck
--- Throw A Frisbee - auto farm hub on the phosphor UI.
--- Auto train clicks, train boost, auto rebirth, auto throw/train toggles, world travel, movement.
+-- Throw A Frisbee - full progression hub on the phosphor UI.
+-- Training/boost/rebirth + gear, arms, discs, trails, eggs, pets, cases, quests, index, event pass.
+-- Uses the game's own Bridge channels and readable Registry/replica data.
 
 local PHOSPHOR_URL = "https://raw.githubusercontent.com/EyeSaberYT/Phosphor/refs/heads/main/Phosphor.lua"
 local function loadPhosphor()
@@ -51,7 +52,18 @@ local Bridge = req(Network, "Bridge")
 local WorldJourney = req(Shared, "WorldJourney")
 local FieldMath = req(Shared, "FieldMath")
 local Configuration = req(Shared, "Configuration")
+local Registry = req(Shared, "Registry")
+local EventPass = req(Shared, "EventPass")
 assert(Bridge, "[frisbee hub] Bridge missing - did the game change?")
+
+local Controllers = ReplicatedStorage:FindFirstChild("Controllers")
+local HatchController = req(Controllers, "HatchController")
+local CaseRollController = req(Controllers, "CaseRollController")
+
+local PlayerScripts = LocalPlayer:FindFirstChildOfClass("PlayerScripts")
+local ClientLoader = PlayerScripts and PlayerScripts:FindFirstChild("ClientLoader")
+local Modules = ClientLoader and ClientLoader:FindFirstChild("Modules")
+local DataAggregation = req(Modules, "DataAggregation")
 
 local function fireBridge(name, a, b, c)
 	local br = Bridge and Bridge[name]
@@ -108,14 +120,30 @@ local autoEquipTrain = false
 local autoRebirth = false
 local autoSetAutoThrow = false
 local autoSetAutoTrain = false
+local autoProgress = true
+local autoGear = true
+local autoArms = true
+local autoFrisbee = true
+local autoTrail = true
+local autoEggs = true
+local autoPets = true
+local autoCases = true
+local autoRewards = true
+local autoWorldTravel = false
 local antiAfk = true
 local walkSpeedEnabled = false
 local walkSpeedValue = 40
 
-local stats = {clicks = 0, boosts = 0, rebirths = 0}
+local stats = {
+	clicks = 0, boosts = 0, rebirths = 0,
+	gear = 0, arms = 0, frisbees = 0, trails = 0,
+	eggs = 0, pets = 0, cases = 0, quests = 0, index = 0, event = 0, travel = 0,
+}
 local lastClick, lastBoost, lastRebirthTry = 0, 0, 0
 local lastRebirthOk = 0
 local lastBoostUntil = 0
+local nextGear, nextArms, nextFrisbee, nextTrail = 0, 0, 0, 0
+local nextEgg, nextPets, nextCase, nextQuest, nextIndex, nextEvent, nextTravel = 0, 0, 0, 0, 0, 0, 0
 
 local function isTraining()
 	return attr("Training") == true
@@ -129,6 +157,156 @@ end
 
 local function currentStrength()
 	return tonumber(attr("Strength")) or 0
+end
+
+---------------------------------------------------------------- progression data
+
+local function snapshot()
+	if not DataAggregation or type(DataAggregation.GetReplica) ~= "function" then return nil end
+	local ok, rep = pcall(function() return DataAggregation:GetReplica() end)
+	if ok and type(rep) == "table" and type(rep.Data) == "table" then return rep.Data end
+end
+
+local function cashOf(d) return tonumber(d and d.Cash) or 0 end
+local function rebirthsOf(d) return tonumber(attr("Rebirths") or (d and d.Rebirths)) or 0 end
+local function levelOf(d) return tonumber(attr("HighestLevel") or (d and d.HighestLevel)) or 0 end
+
+local function worldUnlocked(w)
+	if not w or w == "" then return true end
+	if w == "SunnyPark" then return true end
+	return attr("Unlocked" .. w) == true
+end
+
+local function eggStandCFrame(id)
+	local model = workspace:FindFirstChild("EggStand_" .. tostring(id), true)
+	if not model then return nil end
+	local ok, cf = pcall(function() return model:GetModelCFrame() end)
+	return ok and cf or nil
+end
+
+local function bestEquipment(d)
+	local cash, tier = cashOf(d), tonumber(attr("EquippedTier") or (d and d.EquippedTier)) or 0
+	local best
+	for _, e in pairs(Registry and Registry.Equipment or {}) do
+		if type(e) == "table" and tonumber(e.Tier) and e.Tier > tier then
+			if (tonumber(e.Cost) or math.huge) <= cash then
+				if not best or e.Tier > best.Tier then best = e end
+			end
+		end
+	end
+	return best
+end
+
+local function bestArms(d)
+	local owned = d and d.Arms
+	if type(owned) ~= "table" then return nil end
+	local best
+	for id, e in pairs(Registry and Registry.Arms or {}) do
+		if type(e) == "table" and owned[id] then
+			local mult = tonumber(e.StrengthMultiplier) or 0
+			if not best or mult > (tonumber(best.StrengthMultiplier) or 0) then best = e end
+		end
+	end
+	return best
+end
+
+local function bestFrisbee(d)
+	local unlocked = d and type(d.UnlockedFrisbees) == "table" and d.UnlockedFrisbees or {}
+	local cash, rb = cashOf(d), rebirthsOf(d)
+	local buy, equip
+	for id, e in pairs(Registry and Registry.Frisbees or {}) do
+		if type(e) == "table" and not e.Premium and not e.Exclusive then
+			local cm = tonumber(e.CoinMultiplier) or 0
+			if unlocked[id] == true then
+				if not equip or cm > (tonumber(equip.CoinMultiplier) or 0) then equip = e end
+			elseif (tonumber(e.Cost) or math.huge) <= cash and (tonumber(e.Rebirths) or 0) <= rb then
+				if not buy or cm > (tonumber(buy.CoinMultiplier) or 0) then buy = e end
+			end
+		end
+	end
+	return buy, equip
+end
+
+local function bestTrail(d)
+	local unlocked = d and type(d.UnlockedTrails) == "table" and d.UnlockedTrails or {}
+	local cash = cashOf(d)
+	local buy, equip
+	for id, e in pairs(Registry and Registry.Trails or {}) do
+		if type(e) == "table" and not e.Premium and not e.Exclusive then
+			local bonus = tonumber(e.CoinBonus) or 0
+			if unlocked[id] == true then
+				if not equip or bonus > (tonumber(equip.CoinBonus) or 0) then equip = e end
+			elseif (tonumber(e.Cost) or math.huge) <= cash then
+				if not buy or bonus > (tonumber(buy.CoinBonus) or 0) then buy = e end
+			end
+		end
+	end
+	return buy, equip
+end
+
+local function bestEgg(d)
+	local eggs = Registry and Registry.Pets and Registry.Pets.Eggs
+	if type(eggs) ~= "table" then return nil end
+	local cash, lvl = cashOf(d), levelOf(d)
+	local best
+	for _, e in pairs(eggs) do
+		if type(e) == "table" then
+			local price, order = tonumber(e.Price) or 0, tonumber(e.Order) or 0
+			if price > 0 and price <= cash and (tonumber(e.UnlockLevel) or 0) <= lvl and worldUnlocked(e.World) then
+				if not best or order > (tonumber(best.Order) or 0) then best = e end
+			end
+		end
+	end
+	return best
+end
+
+local function caseId(d)
+	local best, bestOrder
+	for id, e in pairs(Registry and Registry.Cases or {}) do
+		if type(e) == "table" and (tonumber(e.UnlockLevel) or 0) <= levelOf(d) then
+			local order = tonumber(e.Order) or 0
+			if not best or order > bestOrder then best, bestOrder = id, order end
+		end
+	end
+	return best
+end
+
+local function claimableQuest(d)
+	local q = d and d.Quests
+	if type(q) ~= "table" then return nil end
+	for i = 1, (tonumber(Configuration and Configuration.Quests and Configuration.Quests.Slots) or 3) do
+		local v = q[i]
+		if type(v) == "table" and tonumber(v.Progress) and tonumber(v.Target) and v.Progress >= v.Target then
+			return i, v
+		end
+	end
+end
+
+local function eventSeasonId()
+	if type(EventPass) ~= "table" or type(EventPass.Season) ~= "function" then return nil end
+	local ok, s = pcall(function() return EventPass.Season() end)
+	if ok and type(s) == "table" then return s.Id or s.SeasonId end
+end
+
+local function planText()
+	local d = snapshot()
+	local bits = {}
+	local g = bestEquipment(d)
+	local ab = bestArms(d)
+	local fbuy, feq = bestFrisbee(d)
+	local tbuy, teq = bestTrail(d)
+	local egg = bestEgg(d)
+	local cid = caseId(d)
+	local qi = claimableQuest(d)
+	if g then table.insert(bits, "gear:" .. tostring(g.Id)) end
+	if ab and ab.Id ~= attr("EquippedArms") then table.insert(bits, "arms:" .. tostring(ab.Id)) end
+	if fbuy then table.insert(bits, "disc: buy " .. tostring(fbuy.Id)) elseif feq and feq.Id ~= attr("SelectedFrisbee") then table.insert(bits, "disc: " .. tostring(feq.Id)) end
+	if tbuy then table.insert(bits, "trail: buy " .. tostring(tbuy.Id)) elseif teq and teq.Id ~= attr("SelectedTrail") then table.insert(bits, "trail: " .. tostring(teq.Id)) end
+	if egg then table.insert(bits, "egg:" .. tostring(egg.Id)) end
+	if cid then table.insert(bits, "case:" .. tostring(cid)) end
+	if qi then table.insert(bits, "quest:" .. tostring(qi)) end
+	if eventSeasonId() then table.insert(bits, "event pass") end
+	return #bits > 0 and table.concat(bits, " | ") or "all caught up"
 end
 
 ---------------------------------------------------------------- actions
@@ -229,6 +407,184 @@ local function travelTo(worldId)
 	end
 end
 
+local function controllerBusy(ctrl, name)
+	if type(ctrl) ~= "table" or type(ctrl[name]) ~= "function" then return false end
+	local ok, busy = pcall(function() return ctrl[name]() end)
+	return ok and busy == true
+end
+
+local function doGear(d)
+	if not autoProgress or not autoGear or os.clock() < nextGear then return end
+	local e = bestEquipment(d)
+	if not e then return end
+	nextGear = os.clock() + 2
+	local res = getBridge("BuyEquipment", e.Id)
+	if type(res) == "table" and (res.Success or res.Reason == "OWNED") then
+		fireBridge("EquipEquipment", e.Id)
+		if res.Success then
+			stats.gear += 1
+			notify("Bought " .. tostring(e.DisplayName or e.Id), "ok", 3)
+		end
+	end
+end
+
+local function doArms(d)
+	if not autoProgress or not autoArms or os.clock() < nextArms then return end
+	local e = bestArms(d)
+	if not e then return end
+	nextArms = os.clock() + 3
+	if e.Id == attr("EquippedArms") then return end
+	local res = getBridge("EquipArms", e.Id)
+	if type(res) == "table" and res.Success then
+		stats.arms += 1
+		notify("Equipped " .. tostring(e.DisplayName or e.Id), "ok", 3)
+	end
+end
+
+local function doFrisbee(d)
+	if not autoProgress or not autoFrisbee or os.clock() < nextFrisbee then return end
+	local buy, equip = bestFrisbee(d)
+	if buy then
+		nextFrisbee = os.clock() + 2
+		local res = getBridge("BuyFrisbee", buy.Id)
+		if type(res) == "table" and res.Success then
+			stats.frisbees += 1
+			fireBridge("SelectFrisbee", buy.Id)
+			notify("Bought disc " .. tostring(buy.Id), "ok", 3)
+		end
+		return
+	end
+	if equip and equip.Id ~= attr("SelectedFrisbee") then
+		nextFrisbee = os.clock() + 2
+		if fireBridge("SelectFrisbee", equip.Id) then stats.frisbees += 1 end
+	end
+end
+
+local function doTrail(d)
+	if not autoProgress or not autoTrail or os.clock() < nextTrail then return end
+	local buy, equip = bestTrail(d)
+	if buy then
+		nextTrail = os.clock() + 2
+		local res = getBridge("BuyTrail", buy.Id)
+		if type(res) == "table" and res.Success then
+			stats.trails += 1
+			fireBridge("SelectTrail", buy.Id)
+			notify("Bought trail " .. tostring(buy.Id), "ok", 3)
+		end
+		return
+	end
+	if equip and equip.Id ~= attr("SelectedTrail") then
+		nextTrail = os.clock() + 2
+		if fireBridge("SelectTrail", equip.Id) then stats.trails += 1 end
+	end
+end
+
+local function doEgg(d)
+	if not autoProgress or not autoEggs or os.clock() < nextEgg then return end
+	if controllerBusy(HatchController, "Playing") then return end
+	local egg = bestEgg(d)
+	if not egg then return end
+	nextEgg = os.clock() + 5
+	local stand = eggStandCFrame(egg.Id)
+	local root = rootPart()
+	local restore = root and root.CFrame
+	if stand and root then
+		pcall(function() root.CFrame = CFrame.new(stand.Position + Vector3.new(0, 3, 5)) end)
+		task.wait(0.2)
+	end
+	pcall(function() if type(HatchController) == "table" and type(HatchController.Hold) == "function" then HatchController.Hold(true) end end)
+	local res = getBridge("HatchEgg", egg.Id, 1)
+	pcall(function() if type(HatchController) == "table" and type(HatchController.Hold) == "function" then HatchController.Hold(false) end end)
+	if restore and root then
+		task.delay(0.3, function()
+			if alive and root.Parent then pcall(function() root.CFrame = restore end) end
+		end)
+	end
+	if type(res) == "table" and res.Success then
+		stats.eggs += 1
+		nextPets = os.clock() + 1
+		notify("Hatched " .. tostring(egg.Name or egg.Id), "ok", 3)
+	end
+end
+
+local function doPets()
+	if not autoProgress or not autoPets or os.clock() < nextPets then return end
+	nextPets = os.clock() + 15
+	if fireBridge("EquipBestPets") then stats.pets += 1 end
+end
+
+local function doCase(d)
+	if not autoProgress or not autoCases or os.clock() < nextCase then return end
+	if controllerBusy(CaseRollController, "IsRolling") then return end
+	local id = caseId(d)
+	if not id then return end
+	nextCase = os.clock() + 5
+	local res = getBridge("OpenCase", id)
+	if type(res) == "table" and res.Success then
+		stats.cases += 1
+		local offer = res.Offer
+		if type(offer) == "table" and not offer.Granted and not offer.Owned and (tonumber(offer.Price) or 0) <= cashOf(d) then
+			local bought = getBridge("BuyOffer")
+			if type(bought) == "table" and bought.Success then
+				notify("Case reward claimed", "ok", 3)
+			end
+		end
+	end
+end
+
+local function doRewards()
+	if not autoProgress or not autoRewards then return end
+	local d = snapshot()
+	if os.clock() >= nextQuest then
+		local i = claimableQuest(d)
+		if i then
+			nextQuest = os.clock() + 2
+			local res = getBridge("QuestClaim", 5, i)
+			if type(res) == "table" and res.Success then stats.quests += 1 end
+		end
+	end
+	if os.clock() >= nextIndex then
+		nextIndex = os.clock() + 15
+		local res = getBridge("ClaimIndex", "")
+		if type(res) == "table" and res.Success then stats.index += 1 end
+	end
+	if os.clock() >= nextEvent then
+		nextEvent = os.clock() + 15
+		local season = eventSeasonId()
+		if season then
+			local res = getBridge("EventPassClaimAll", 10, season)
+			if type(res) == "table" and res.Success then stats.event += 1 end
+		end
+	end
+end
+
+local function doWorldTravel()
+	if not autoProgress or not autoWorldTravel or isTraining() or os.clock() < nextTravel then return end
+	if type(WorldJourney) ~= "table" or type(WorldJourney.Order) ~= "table" then return end
+	local here = currentWorld()
+	local best
+	for _, w in ipairs(WorldJourney.Order) do
+		if w ~= here and attr("Unlocked" .. w) == true then best = w end
+	end
+	if best then
+		nextTravel = os.clock() + 30
+		if fireBridge("TravelToWorld", best) then stats.travel += 1 end
+	end
+end
+
+local function doProgression()
+	if not autoProgress then return end
+	local d = snapshot()
+	local steps = {
+		{doGear, d}, {doArms, d}, {doFrisbee, d}, {doTrail, d},
+		{doEgg, d}, {doPets}, {doCase, d}, {doRewards}, {doWorldTravel},
+	}
+	for _, step in ipairs(steps) do
+		local ok, err = pcall(step[1], step[2])
+		if not ok then warn("[frisbee hub] progress: " .. tostring(err)) end
+	end
+end
+
 ---------------------------------------------------------------- anti afk / movement
 
 local afkConn
@@ -254,6 +610,8 @@ getgenv().__frisbeehub = {
 	stop = stopHub,
 	boostRemaining = boostRemaining,
 	boostPopupVisible = boostPopupVisible,
+	snapshot = snapshot,
+	plan = planText,
 }
 
 RunService.Heartbeat:Connect(function()
@@ -321,6 +679,28 @@ local lblWorld = TabFarm:Label("world: ...")
 local lblTraining = TabFarm:Label("training: ...")
 local lblBoost = TabFarm:Label("x2 boost: off | popup: false")
 local lblStats = TabFarm:Label("clicks: 0 | boosts: 0 | rebirths: 0")
+
+local TabAuto = Window:Tab("auto")
+
+TabAuto:Section("progression loop")
+TabAuto:Toggle({Name = "auto_progress", Desc = "master switch for all progression features", Default = true, Callback = function(v) autoProgress = v end})
+TabAuto:Toggle({Name = "auto_buy_gear", Desc = "buys and equips the highest affordable bar", Default = true, Callback = function(v) autoGear = v end})
+TabAuto:Toggle({Name = "auto_equip_arms", Desc = "equips the strongest owned arms", Default = true, Callback = function(v) autoArms = v end})
+TabAuto:Toggle({Name = "auto_buy_discs", Desc = "buys/equips the best non-Robux disc", Default = true, Callback = function(v) autoFrisbee = v end})
+TabAuto:Toggle({Name = "auto_buy_trails", Desc = "buys/equips the best non-event trail", Default = true, Callback = function(v) autoTrail = v end})
+
+TabAuto:Section("pets and cases")
+TabAuto:Toggle({Name = "auto_hatch_eggs", Desc = "teleports to the stand, hatches the best affordable egg, returns", Default = true, Callback = function(v) autoEggs = v end})
+TabAuto:Toggle({Name = "auto_equip_best_pets", Desc = "uses the game's EquipBestPets bridge", Default = true, Callback = function(v) autoPets = v end})
+TabAuto:Toggle({Name = "auto_cases", Desc = "opens the case and claims its offer when affordable", Default = true, Callback = function(v) autoCases = v end})
+
+TabAuto:Section("rewards")
+TabAuto:Toggle({Name = "auto_claim_rewards", Desc = "claims quests, pet index, and event pass rewards", Default = true, Callback = function(v) autoRewards = v end})
+TabAuto:Toggle({Name = "auto_world_travel", Desc = "moves to the furthest unlocked world (off by default)", Default = false, Callback = function(v) autoWorldTravel = v end})
+local lblPlan = TabAuto:Label("next: ...")
+local lblCounts = TabAuto:Label("gear 0 | arms 0 | discs 0 | trails 0")
+local lblProgress = TabAuto:Label("eggs 0 | pets 0 | cases 0 | quests 0 | index 0 | event 0")
+TabAuto:Label("Robux-only spins, gifts, and passes are never purchased.")
 
 TabWorld:Section("travel")
 local worldLabel = TabWorld:Label("current: " .. tostring(currentWorld()))
@@ -394,6 +774,13 @@ end)
 
 task.spawn(function()
 	while alive do
+		pcall(function() doProgression() end)
+		task.wait(1)
+	end
+end)
+
+task.spawn(function()
+	while alive do
 		pcall(function()
 			lblStrength.Text = "strength: " .. short(currentStrength()) .. " | rebirths: " .. tostring(attr("Rebirths") or 0)
 			lblWorld.Text = "world: " .. tostring(currentWorld()) .. " | best throw: " .. tostring(attr("WorldBest") or 0) .. "m"
@@ -404,6 +791,9 @@ task.spawn(function()
 			local rem = boostRemaining()
 			lblBoost.Text = "x2 boost: " .. (rem > 0 and string.format("%.1fs", rem) or "off") .. " | popup: " .. tostring(boostPopupVisible())
 			lblStats.Text = "clicks: " .. tostring(stats.clicks) .. " | boosts: " .. tostring(stats.boosts) .. " | rebirths: " .. tostring(stats.rebirths)
+			lblPlan.Text = "next: " .. planText()
+			lblCounts.Text = "gear " .. tostring(stats.gear) .. " | arms " .. tostring(stats.arms) .. " | discs " .. tostring(stats.frisbees) .. " | trails " .. tostring(stats.trails)
+			lblProgress.Text = "eggs " .. tostring(stats.eggs) .. " | pets " .. tostring(stats.pets) .. " | cases " .. tostring(stats.cases) .. " | quests " .. tostring(stats.quests) .. " | index " .. tostring(stats.index) .. " | event " .. tostring(stats.event)
 			worldLabel.Text = "current: " .. tostring(currentWorld())
 			Window:SetStatus("str " .. short(currentStrength()) .. " | " .. tostring(currentWorld()))
 		end)
