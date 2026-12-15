@@ -97,6 +97,11 @@ do
 	for _, name in ipairs({"ZonesUtil", "WorldsUtil", "RanksUtil"}) do
 		M[name] = req(Util and Util:FindFirstChild(name))
 	end
+	local rng = Client:FindFirstChild("ChristmasRngCmds")
+	for _, name in ipairs({"Bells", "Stations", "Chests", "Weather", "Crafting", "DiceTable", "DiceMerchant",
+		"Elf", "Merchant", "Pass", "Reveal", "Contests", "Egg", "Sleigh", "StationFarm"}) do
+		M["Rng" .. name] = req(rng and rng:FindFirstChild(name))
+	end
 	M.Directory = req(Library:FindFirstChild("Directory"))
 	M.Balancing = req(Library:FindFirstChild("Balancing"))
 	M.Variables = req(Library:FindFirstChild("Variables"))
@@ -210,6 +215,13 @@ local function christmasRngStep()
 	local d = save()
 	local r = d and d.ChristmasRng
 	info.rng = ("rolls %s · bells G%s S%s"):format(short(r and r.Rolls), short(r and r.BellRolls), short(r and r.Bells and r.Bells.Silver))
+	local stationWork = 0
+	for _ in pairs(r and r.Stations or {}) do stationWork += 1 end
+	local pass = nil
+	info.rngDetails = ("points %s · coins %s · tree %s/%s · egg stage %s · stations %s · bell due %s · pass %s"):format(
+		short(r and r.Points), short(coins("ChristmasRngCoins")), short(M.ChristmasRngTreeCmds and V(M.ChristmasRngTreeCmds.GetUnlockedCount)),
+		short(M.ChristmasRngTreeCmds and V(M.ChristmasRngTreeCmds.GetTotal)), tostring(M.RngEgg and V(M.RngEgg.Stage) or "?"),
+		tostring(stationWork), tostring(r and r.Bells and "active" or "-"), tostring(pass and pass.Sign or "-"))
 	if M.RngEggCmds then
 		if S.rngRoll then G(M.RngEggCmds.SetHiddenRolls, true) else G(M.RngEggCmds.SetHiddenRolls, false) end
 		if S.rngRoll and os.clock() >= rngNextRoll and V(M.RngEggCmds.IsRevealing) ~= true
@@ -240,17 +252,20 @@ local function christmasRngStep()
 		end
 	end
 	if S.rngTree and M.ChristmasRngTree and M.ChristmasRngTreeCmds then
-		local best, bestPrice
-		for id, node in pairs(V(M.ChristmasRngTree.All) or {}) do
-			if type(node) == "table" and not node.Root and not V(M.ChristmasRngTreeCmds.IsUnlocked, id)
-				and V(M.ChristmasRngTreeCmds.IsUnlockable, id) and V(M.ChristmasRngTreeCmds.CanAfford, id) then
-				local price = tonumber(V(M.ChristmasRngTreeCmds.Price, id)) or math.huge
-				if not bestPrice or price < bestPrice then best, bestPrice = id, price end
+		-- Unlocking a node can make its children affordable immediately. Drain the
+		-- current chain in one pass, with a cap to avoid hammering the event server.
+		for _ = 1, 12 do
+			local best, bestPrice
+			for id, node in pairs(V(M.ChristmasRngTree.All) or {}) do
+				if type(node) == "table" and not node.Root and not V(M.ChristmasRngTreeCmds.IsUnlocked, id)
+					and V(M.ChristmasRngTreeCmds.IsUnlockable, id) and V(M.ChristmasRngTreeCmds.CanAfford, id) then
+					local price = tonumber(V(M.ChristmasRngTreeCmds.Price, id)) or math.huge
+					if not bestPrice or price < bestPrice then best, bestPrice = id, price end
+				end
 			end
-		end
-		if best then
+			if not best then break end
 			local ok = G(M.ChristmasRngTreeCmds.Unlock, best)
-			if ok then stats.rngTree += 1 end
+			if ok then stats.rngTree += 1 else break end
 		end
 	end
 end
@@ -1369,6 +1384,8 @@ local function brainStep()
 end
 
 local function choresStep()
+	local okRng, errRng = pcall(christmasRngStep)
+	if not okRng then report("Christmas RNG", errRng) end
 	if pausedReason() then return end
 	local d = save()
 	if not d then return end
@@ -1454,16 +1471,17 @@ end
 do
 	local RNG = Window:Tab("rng_event")
 	RNG:Section("Christmas RNG (current event)")
-	H.rngRoll = RNG:Toggle({Name = "auto_roll", Desc = "uses RngEggCmds.SetHiddenRolls while inside Christmas RNG", Default = true, Callback = function(on)
+	H.rngRoll = RNG:Toggle({Name = "auto_roll", Desc = "calls the current Christmas RNG egg roll with hidden results", Default = true, Callback = function(on)
 		S.rngRoll = on
 		if not on and M.RngEggCmds then G(M.RngEggCmds.SetHiddenRolls, false) end
 	end})
 	H.rngDice = RNG:Toggle({Name = "auto_dice", Desc = "enables the event's own Dice Merchant auto-buy after its tree node is unlocked", Default = true, Callback = function(on) S.rngDice = on end})
 	H.rngCraft = RNG:Toggle({Name = "craft_dice", Desc = "crafts every available standard dice recipe through LuckyDiceCmds", Default = true, Callback = function(on) S.rngCraft = on end})
-	H.rngTree = RNG:Toggle({Name = "buy_tree_upgrades", Desc = "buys the cheapest currently unlockable Christmas RNG tree upgrade", Default = true, Callback = function(on) S.rngTree = on end})
+	H.rngTree = RNG:Toggle({Name = "buy_tree_upgrades", Desc = "drains all currently affordable Christmas RNG tree upgrades", Default = true, Callback = function(on) S.rngTree = on end})
 	RNG:Section("live")
 	UI.rng = RNG:Label("rng: -")
 	UI.rngTree = RNG:Label("tree: -")
+	UI.rngDetails = RNG:Label("event details: -")
 	RNG:Label("Stations, bells, weather, chests, elf, pet merchant and pass use the event's own UI/state; no stale remotes are forced.")
 end
 
@@ -1632,6 +1650,7 @@ local function infoStep()
 	local rd = d and d.ChristmasRng
 	UI.rngTree.Text = ("tree: %s upgrades · %s%% unlocked · crafts %d"):format(stats.rngTree,
 		rd and M.ChristmasRngTreeCmds and short(V(M.ChristmasRngTreeCmds.GetUnlockedPercent)) or "?", stats.rngCrafts)
+	UI.rngDetails.Text = "event details: " .. tostring(info.rngDetails or "loading")
 	local q = info.quests or {}
 	for i = 1, #UI.quest do
 		UI.quest[i].Text = q[i] and ("  " .. q[i]) or (i == 1 and (S.rankQuests and "  (reading your quests)" or "  rank_quests is off") or "")
@@ -1657,8 +1676,6 @@ task.spawn(function()
 		E()
 		local ok, err = pcall(choresStep)
 		if not ok then report("chores", err) end
-		local okRng, errRng = pcall(christmasRngStep)
-		if not okRng then report("Christmas RNG", errRng) end
 		task.wait(1)
 	end
 end)
@@ -1688,6 +1705,9 @@ Window:OnUnload(function()
 	applyAfk() -- rendering and your fps cap back
 	if M.AutoFarmCmds and V(M.AutoFarmCmds.IsEnabled) == true then
 		G(M.AutoFarmCmds.Disable)
+	end
+	if M.RngEggCmds and V(M.RngEggCmds.IsRollingHidden) == true then
+		G(M.RngEggCmds.SetHiddenRolls, false)
 	end
 
 	if V(M.HatchingCmds.IsHatching) then G(M.HatchingCmds.StopHatching) end
