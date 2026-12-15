@@ -15,6 +15,7 @@ local GAMES = {
 	[10773092464] = {name = "Unscrew Every Screw", url = REPO .. "games/UnscrewEveryScrew.lua"},
 	[3317771874] = {name = "Pet Simulator 99", url = REPO .. "games/PetSimulator99.lua"},
 	[10563114921] = {name = "Steal An Egg", url = REPO .. "games/StealAnEgg.lua"},
+	[10768056941] = {name = "Throw A Frisbee", url = REPO .. "games/ThrowAFrisbee.lua"},
 	-- [1234567890] = {name = "Some Game", url = REPO .. "games/SomeGame.lua"},
 }
 
