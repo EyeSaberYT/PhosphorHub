@@ -171,6 +171,7 @@ local stats = {zones = 0, rebirths = 0, sweeps = 0, batches = 0, eggs = 0, equip
 local info = {} -- what the loops found out, for the labels
 local activity = "starting"
 local reported = {}
+local rngNextRoll = 0
 local function report(name, err)
 	local key = name .. tostring(err)
 	if not reported[key] then
@@ -211,6 +212,14 @@ local function christmasRngStep()
 	info.rng = ("rolls %s · bells G%s S%s"):format(short(r and r.Rolls), short(r and r.BellRolls), short(r and r.Bells and r.Bells.Silver))
 	if M.RngEggCmds then
 		if S.rngRoll then G(M.RngEggCmds.SetHiddenRolls, true) else G(M.RngEggCmds.SetHiddenRolls, false) end
+		if S.rngRoll and os.clock() >= rngNextRoll and V(M.RngEggCmds.IsRevealing) ~= true
+			and V(M.RngEggCmds.UpgradesOpen) ~= true then
+			local ok = G(M.RngEggCmds.Roll, "ChristmasRng")
+			local egg = M.Directory.RngEggs and M.Directory.RngEggs.ChristmasRng
+			local cooldown = egg and tonumber(V(M.RngEggCmds.ComputeCooldown, egg)) or 4
+			rngNextRoll = os.clock() + math.max(0.25, cooldown or 4)
+			if not ok then rngNextRoll = os.clock() + 0.5 end
+		end
 	end
 	if S.rngDice and M.ChristmasRngCmds.Feature then
 		local dm = V(C.Feature, "DiceMerchant")
