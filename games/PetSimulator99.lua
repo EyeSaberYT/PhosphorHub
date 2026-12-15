@@ -91,17 +91,14 @@ do
 		"ConsumableCmds", "EventPassCmds", "AchievementCmds", "LootableCmds", "RebirthCmds", "EggCmds", "HatchingCmds",
 		"PetCmds", "PotionCmds", "FruitCmds", "CurrencyCmds", "UpgradeCmds", "EnchantCmds", "LoginStreakCmds", "InstancingCmds",
 		"TradingPlazaCmds", "FFlags", "MasteryCmds", "FlexibleFlagCmds", "RankCmds", "HoverboardCmds", "MachineCmds",
-		"ChristmasRngCmds", "ChristmasRngTreeCmds", "LuckyDiceCmds", "RngEggCmds"}) do
+		"ChristmasRngCmds", "ChristmasRngTreeCmds", "LuckyDiceCmds", "RngEggCmds", "InstanceZoneCmds"}) do
 		M[name] = req(Client:FindFirstChild(name))
 	end
 	for _, name in ipairs({"ZonesUtil", "WorldsUtil", "RanksUtil"}) do
 		M[name] = req(Util and Util:FindFirstChild(name))
 	end
 	local rng = Client:FindFirstChild("ChristmasRngCmds")
-	for _, name in ipairs({"Bells", "Stations", "Chests", "Weather", "Crafting", "DiceTable", "DiceMerchant",
-		"Elf", "Merchant", "Pass", "Reveal", "Contests", "Egg", "Sleigh", "StationFarm"}) do
-		M["Rng" .. name] = req(rng and rng:FindFirstChild(name))
-	end
+	M.RngDiceMerchant = req(rng and rng:FindFirstChild("DiceMerchant"))
 	M.Directory = req(Library:FindFirstChild("Directory"))
 	M.Balancing = req(Library:FindFirstChild("Balancing"))
 	M.Variables = req(Library:FindFirstChild("Variables"))
@@ -160,7 +157,7 @@ local alive = true
 local S = {
 	bestArea = true, collect = true, -- farming
 	autoFarm = true, -- use the game's own AutoFarm command when the current build makes it free
-	rngRoll = true, rngDice = true, rngCraft = true, rngTree = true, -- current Christmas RNG client commands
+	rngRoll = true, rngDice = true, rngCraft = true, rngTree = true, rngZones = true, rngElf = true, -- current Christmas RNG client commands
 	zones = true, rebirth = true, -- progress
 	hatch = true, hatchShare = 50, equipBest = true, -- hatching: % of your coins + income eggs may use
 	potions = true, potionMaxTier = 10, fruits = true, rewards = true,
@@ -172,11 +169,13 @@ local S = {
 }
 local stats = {zones = 0, rebirths = 0, sweeps = 0, batches = 0, eggs = 0, equips = 0, potions = 0, fruits = 0,
 	gifts = 0, rankRewards = 0, streaks = 0, questItems = 0, magnets = 0, instantOrbs = 0, machines = 0,
-	rngCrafts = 0, rngTree = 0}
+	rngCrafts = 0, rngTree = 0, rngZones = 0, rngElf = 0}
 local info = {} -- what the loops found out, for the labels
 local activity = "starting"
 local reported = {}
 local rngNextRoll = 0
+local rngNextElf = 0
+local elfAttemptDay
 local function report(name, err)
 	local key = name .. tostring(err)
 	if not reported[key] then
@@ -218,10 +217,42 @@ local function christmasRngStep()
 	local stationWork = 0
 	for _ in pairs(r and r.Stations or {}) do stationWork += 1 end
 	local pass = nil
+	local stage = 1
+	for i, node in ipairs({400, 401, 402, 403}) do
+		if M.ChristmasRngTreeCmds and V(M.ChristmasRngTreeCmds.IsUnlocked, node) then stage = i + 1 end
+	end
 	info.rngDetails = ("points %s · coins %s · tree %s/%s · egg stage %s · stations %s · bell due %s · pass %s"):format(
 		short(r and r.Points), short(coins("ChristmasRngCoins")), short(M.ChristmasRngTreeCmds and V(M.ChristmasRngTreeCmds.GetUnlockedCount)),
-		short(M.ChristmasRngTreeCmds and V(M.ChristmasRngTreeCmds.GetTotal)), tostring(M.RngEgg and V(M.RngEgg.Stage) or "?"),
+		short(M.ChristmasRngTreeCmds and V(M.ChristmasRngTreeCmds.GetTotal)), tostring(stage),
 		tostring(stationWork), tostring(r and r.Bells and "active" or "-"), tostring(pass and pass.Sign or "-"))
+	if S.rngZones and M.InstanceZoneCmds and M.FFlags then
+		local nextZone, price
+		local priceKeys = {[2] = "ChristmasRng_GatePriceZ2", [3] = "ChristmasRng_GatePriceZ3", [4] = "ChristmasRng_GatePriceZ4", [5] = "ChristmasRng_GatePriceZ5"}
+		for n = 2, 5 do
+			if not V(M.InstanceZoneCmds.IsUnlocked, n) then
+				nextZone = n
+				local key = M.FFlags.Keys and M.FFlags.Keys[priceKeys[n]]
+				price = key and tonumber(V(M.FFlags.Get, key))
+				break
+			end
+		end
+		if nextZone and price and coins("ChristmasRngCoins") >= price then
+			local ok, done = timed(10, M.Network.Invoke, "InstanceZones_RequestPurchase", "ChristmasRng", nextZone, price)
+			if ok and done then stats.rngZones += 1 end
+		end
+	end
+	if S.rngElf and M.InstancingCmds and os.clock() >= rngNextElf
+		and elfAttemptDay ~= (r and r.ElfDay) then
+		local instance = V(M.InstancingCmds.Get)
+		if instance and type(instance.InvokeCustom) == "function" then
+			local ok, found = G(instance.InvokeCustom, instance, "WG_Ack")
+			rngNextElf = os.clock() + 10
+			if ok and found then
+				elfAttemptDay = r and r.ElfDay
+				stats.rngElf += 1
+			end
+		end
+	end
 	if M.RngEggCmds then
 		if S.rngRoll then G(M.RngEggCmds.SetHiddenRolls, true) else G(M.RngEggCmds.SetHiddenRolls, false) end
 		if S.rngRoll and os.clock() >= rngNextRoll and V(M.RngEggCmds.IsRevealing) ~= true
@@ -233,11 +264,10 @@ local function christmasRngStep()
 			if not ok then rngNextRoll = os.clock() + 0.5 end
 		end
 	end
-	if S.rngDice and M.ChristmasRngCmds.Feature then
-		local dm = V(C.Feature, "DiceMerchant")
-		if dm and type(dm.Toggle) == "function" and M.ChristmasRngTreeCmds and V(M.ChristmasRngTreeCmds.GetPower, "AutoDiceBuy") > 0 then
-			if V(dm.AutoDiceBuyOn) ~= true then G(dm.Toggle) end
-		end
+	if S.rngDice and M.RngDiceMerchant and M.ChristmasRngTreeCmds
+		and V(M.ChristmasRngTreeCmds.GetPower, "AutoDiceBuy") > 0
+		and V(M.RngDiceMerchant.AutoDiceBuyOn) ~= true then
+		G(M.RngDiceMerchant.Toggle)
 	end
 	if S.rngCraft and M.LuckyDiceCmds then
 		local maxIndex = tonumber(V(M.LuckyDiceCmds.ComputeLargestStandardIndex)) or 0
@@ -1478,6 +1508,8 @@ do
 	H.rngDice = RNG:Toggle({Name = "auto_dice", Desc = "enables the event's own Dice Merchant auto-buy after its tree node is unlocked", Default = true, Callback = function(on) S.rngDice = on end})
 	H.rngCraft = RNG:Toggle({Name = "craft_dice", Desc = "crafts every available standard dice recipe through LuckyDiceCmds", Default = true, Callback = function(on) S.rngCraft = on end})
 	H.rngTree = RNG:Toggle({Name = "buy_tree_upgrades", Desc = "drains all currently affordable Christmas RNG tree upgrades", Default = true, Callback = function(on) S.rngTree = on end})
+	H.rngZones = RNG:Toggle({Name = "buy_event_zones", Desc = "buys the next Christmas RNG area through InstanceZones_RequestPurchase", Default = true, Callback = function(on) S.rngZones = on end})
+	H.rngElf = RNG:Toggle({Name = "find_secret_elf", Desc = "acknowledges the current secret elf through the live WG_Ack action", Default = true, Callback = function(on) S.rngElf = on end})
 	RNG:Section("live")
 	UI.rng = RNG:Label("rng: -")
 	UI.rngTree = RNG:Label("tree: -")
@@ -1648,8 +1680,8 @@ local function infoStep()
 	end
 	UI.rng.Text = "rng: " .. tostring(info.rng or "loading")
 	local rd = d and d.ChristmasRng
-	UI.rngTree.Text = ("tree: %s upgrades · %s%% unlocked · crafts %d"):format(stats.rngTree,
-		rd and M.ChristmasRngTreeCmds and short(V(M.ChristmasRngTreeCmds.GetUnlockedPercent)) or "?", stats.rngCrafts)
+	UI.rngTree.Text = ("tree: %s upgrades · %s%% unlocked · crafts %d · zones %d · elves %d"):format(stats.rngTree,
+		rd and M.ChristmasRngTreeCmds and short(V(M.ChristmasRngTreeCmds.GetUnlockedPercent)) or "?", stats.rngCrafts, stats.rngZones, stats.rngElf)
 	UI.rngDetails.Text = "event details: " .. tostring(info.rngDetails or "loading")
 	local q = info.quests or {}
 	for i = 1, #UI.quest do
