@@ -90,7 +90,8 @@ do
 	for _, name in ipairs({"Save", "Network", "ZoneCmds", "MapCmds", "TeleportMapCmds", "AutoFarmCmds", "BoostCmds", "DaycareCmds",
 		"ConsumableCmds", "EventPassCmds", "AchievementCmds", "LootableCmds", "RebirthCmds", "EggCmds", "HatchingCmds",
 		"PetCmds", "PotionCmds", "FruitCmds", "CurrencyCmds", "UpgradeCmds", "EnchantCmds", "LoginStreakCmds", "InstancingCmds",
-		"TradingPlazaCmds", "FFlags", "MasteryCmds", "FlexibleFlagCmds", "RankCmds", "HoverboardCmds", "MachineCmds"}) do
+		"TradingPlazaCmds", "FFlags", "MasteryCmds", "FlexibleFlagCmds", "RankCmds", "HoverboardCmds", "MachineCmds",
+		"ChristmasRngCmds", "ChristmasRngTreeCmds", "LuckyDiceCmds", "RngEggCmds"}) do
 		M[name] = req(Client:FindFirstChild(name))
 	end
 	for _, name in ipairs({"ZonesUtil", "WorldsUtil", "RanksUtil"}) do
@@ -99,6 +100,7 @@ do
 	M.Directory = req(Library:FindFirstChild("Directory"))
 	M.Balancing = req(Library:FindFirstChild("Balancing"))
 	M.Variables = req(Library:FindFirstChild("Variables"))
+	M.ChristmasRngTree = req(Util and Util:FindFirstChild("ChristmasRngTree"))
 	M.Hatching = req(Types and Types:FindFirstChild("Hatching"))
 	local bal = Library:FindFirstChild("Balancing")
 	local priceFn = req(bal and bal:FindFirstChild("CalcEggPricePlayer"))
@@ -153,6 +155,7 @@ local alive = true
 local S = {
 	bestArea = true, collect = true, -- farming
 	autoFarm = true, -- use the game's own AutoFarm command when the current build makes it free
+	rngRoll = true, rngDice = true, rngCraft = true, rngTree = true, -- current Christmas RNG client commands
 	zones = true, rebirth = true, -- progress
 	hatch = true, hatchShare = 50, equipBest = true, -- hatching: % of your coins + income eggs may use
 	potions = true, potionMaxTier = 10, fruits = true, rewards = true,
@@ -163,7 +166,8 @@ local S = {
 	instantOrbs = false, -- every orb picked up as it spawns (Super Magnet style; riskier, so off by default)
 }
 local stats = {zones = 0, rebirths = 0, sweeps = 0, batches = 0, eggs = 0, equips = 0, potions = 0, fruits = 0,
-	gifts = 0, rankRewards = 0, streaks = 0, questItems = 0, magnets = 0, instantOrbs = 0, machines = 0}
+	gifts = 0, rankRewards = 0, streaks = 0, questItems = 0, magnets = 0, instantOrbs = 0, machines = 0,
+	rngCrafts = 0, rngTree = 0}
 local info = {} -- what the loops found out, for the labels
 local activity = "starting"
 local reported = {}
@@ -190,6 +194,55 @@ local function autoFarmStep()
 	info.autoFarm = "game command enabled"
 	if V(M.AutoFarmCmds.IsEnabled) ~= true then
 		G(M.AutoFarmCmds.Enable)
+	end
+end
+
+-- Christmas RNG: these are the live client commands used by the event UI.  No old
+-- Christmas remotes are guessed here; every action is gated by the event instance.
+local function christmasRngStep()
+	local I, C = M.InstancingCmds, M.ChristmasRngCmds
+	if not (I and C and V(C.Instance) and V(I.IsInInstance, "ChristmasRng")) then
+		info.rng = "return to Christmas RNG"
+		if M.RngEggCmds and V(M.RngEggCmds.IsRollingHidden) == true then G(M.RngEggCmds.SetHiddenRolls, false) end
+		return
+	end
+	local d = save()
+	local r = d and d.ChristmasRng
+	info.rng = ("rolls %s · bells G%s S%s"):format(short(r and r.Rolls), short(r and r.BellRolls), short(r and r.Bells and r.Bells.Silver))
+	if M.RngEggCmds then
+		if S.rngRoll then G(M.RngEggCmds.SetHiddenRolls, true) else G(M.RngEggCmds.SetHiddenRolls, false) end
+	end
+	if S.rngDice and M.ChristmasRngCmds.Feature then
+		local dm = V(C.Feature, "DiceMerchant")
+		if dm and type(dm.Toggle) == "function" and M.ChristmasRngTreeCmds and V(M.ChristmasRngTreeCmds.GetPower, "AutoDiceBuy") > 0 then
+			if V(dm.AutoDiceBuyOn) ~= true then G(dm.Toggle) end
+		end
+	end
+	if S.rngCraft and M.LuckyDiceCmds then
+		local maxIndex = tonumber(V(M.LuckyDiceCmds.ComputeLargestStandardIndex)) or 0
+		for i = 1, math.max(0, maxIndex - 1) do
+			local item = V(M.LuckyDiceCmds.GetStandardItem, i)
+			local id = item and V(item.GetId, item)
+			local n = id and tonumber(V(M.LuckyDiceCmds.ComputeMaxCraftable, id)) or 0
+			if id and n > 0 then
+				local ok = G(M.LuckyDiceCmds.Craft, id, n)
+				if ok then stats.rngCrafts += n end
+			end
+		end
+	end
+	if S.rngTree and M.ChristmasRngTree and M.ChristmasRngTreeCmds then
+		local best, bestPrice
+		for id, node in pairs(V(M.ChristmasRngTree.All) or {}) do
+			if type(node) == "table" and not node.Root and not V(M.ChristmasRngTreeCmds.IsUnlocked, id)
+				and V(M.ChristmasRngTreeCmds.IsUnlockable, id) and V(M.ChristmasRngTreeCmds.CanAfford, id) then
+				local price = tonumber(V(M.ChristmasRngTreeCmds.Price, id)) or math.huge
+				if not bestPrice or price < bestPrice then best, bestPrice = id, price end
+			end
+		end
+		if best then
+			local ok = G(M.ChristmasRngTreeCmds.Unlock, best)
+			if ok then stats.rngTree += 1 end
+		end
 	end
 end
 
@@ -1389,6 +1442,22 @@ do
 	UI.hatch = Hatch:Label("hatched: -")
 end
 
+do
+	local RNG = Window:Tab("rng_event")
+	RNG:Section("Christmas RNG (current event)")
+	H.rngRoll = RNG:Toggle({Name = "auto_roll", Desc = "uses RngEggCmds.SetHiddenRolls while inside Christmas RNG", Default = true, Callback = function(on)
+		S.rngRoll = on
+		if not on and M.RngEggCmds then G(M.RngEggCmds.SetHiddenRolls, false) end
+	end})
+	H.rngDice = RNG:Toggle({Name = "auto_dice", Desc = "enables the event's own Dice Merchant auto-buy after its tree node is unlocked", Default = true, Callback = function(on) S.rngDice = on end})
+	H.rngCraft = RNG:Toggle({Name = "craft_dice", Desc = "crafts every available standard dice recipe through LuckyDiceCmds", Default = true, Callback = function(on) S.rngCraft = on end})
+	H.rngTree = RNG:Toggle({Name = "buy_tree_upgrades", Desc = "buys the cheapest currently unlockable Christmas RNG tree upgrade", Default = true, Callback = function(on) S.rngTree = on end})
+	RNG:Section("live")
+	UI.rng = RNG:Label("rng: -")
+	UI.rngTree = RNG:Label("tree: -")
+	RNG:Label("Stations, bells, weather, chests, elf, pet merchant and pass use the event's own UI/state; no stale remotes are forced.")
+end
+
 -- afk mode: while you're tabbed out (or always), no 3D rendering and 15 fps, so Roblox barely uses your PC;
 -- back in the window, both come back as they were (your own fps cap included)
 local afk = {applied = false, cap = nil}
@@ -1550,6 +1619,10 @@ local function infoStep()
 		UI.slots.Text = ("slots: pets %s/%s · eggs %s/%s bought (of what your rank allows)"):format(tostring(d.PetSlotsPurchased),
 			tostring(maxPet or "?"), tostring(d.EggSlotsPurchased), tostring(maxEgg or "?"))
 	end
+	UI.rng.Text = "rng: " .. tostring(info.rng or "loading")
+	local rd = d and d.ChristmasRng
+	UI.rngTree.Text = ("tree: %s upgrades · %s%% unlocked · crafts %d"):format(stats.rngTree,
+		rd and M.ChristmasRngTreeCmds and short(V(M.ChristmasRngTreeCmds.GetUnlockedPercent)) or "?", stats.rngCrafts)
 	local q = info.quests or {}
 	for i = 1, #UI.quest do
 		UI.quest[i].Text = q[i] and ("  " .. q[i]) or (i == 1 and (S.rankQuests and "  (reading your quests)" or "  rank_quests is off") or "")
@@ -1575,6 +1648,8 @@ task.spawn(function()
 		E()
 		local ok, err = pcall(choresStep)
 		if not ok then report("chores", err) end
+		local okRng, errRng = pcall(christmasRngStep)
+		if not okRng then report("Christmas RNG", errRng) end
 		task.wait(1)
 	end
 end)
