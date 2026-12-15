@@ -278,7 +278,7 @@ Window = Phosphor:CreateWindow({
 	Width = 470,
 	Height = 520,
 	HideKey = Enum.KeyCode.RightShift,
-	Reload = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/EyeSaberYT/PhosphorHub/main/games/ThrowAFrisbee.lua?t=" .. os.time()))()'
+	Reload = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/EyeSaberYT/PhosphorHub/refs/heads/main/games/ThrowAFrisbee.lua?t=" .. os.time()))()'
 })
 
 Window:SetStatus(placeName)
